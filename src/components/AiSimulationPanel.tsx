@@ -1,0 +1,362 @@
+import React, { useState } from 'react';
+import { 
+  Sparkles, 
+  Upload, 
+  Play, 
+  AlertTriangle, 
+  CheckCircle2, 
+  FileText, 
+  ShieldAlert, 
+  Cpu, 
+  Crosshair,
+  Loader2
+} from 'lucide-react';
+
+interface AiSimulationPanelProps {
+  accessToken: string;
+  onTriggerWebhook: (cameraId: number, incidentType: 'Weapon Detected' | 'Fall/Collapse', confidence: number) => Promise<void>;
+}
+
+const MAX_UPLOAD_SIZE_BYTES = 14 * 1024 * 1024;
+
+export const AiSimulationPanel: React.FC<AiSimulationPanelProps> = ({ accessToken, onTriggerWebhook }) => {
+  const [selectedImage, setSelectedImage] = useState<string | null>(null);
+  const [selectedVideo, setSelectedVideo] = useState<string | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [aiResult, setAiResult] = useState<any>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [incidentSaveError, setIncidentSaveError] = useState<string | null>(null);
+  const [selectedCameraId, setSelectedCameraId] = useState(1);
+  const [customPrompt, setCustomPrompt] = useState('');
+
+  // Handle file drop or selection
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const isImage = ['image/jpeg', 'image/png', 'image/webp'].includes(file.type);
+    const isVideo = ['video/mp4', 'video/webm', 'video/quicktime'].includes(file.type);
+
+    if (!isImage && !isVideo) {
+      setSelectedImage(null);
+      setSelectedVideo(null);
+      setAiResult(null);
+      setUploadError('Choose a JPEG, PNG, or WebP image, or an MP4, WebM, or MOV video.');
+      return;
+    }
+
+    if (file.size > MAX_UPLOAD_SIZE_BYTES) {
+      setSelectedImage(null);
+      setSelectedVideo(null);
+      setAiResult(null);
+      setUploadError('The file is too large. Choose a file smaller than 14 MB for inline AI analysis.');
+      return;
+    }
+
+    setSelectedImage(null);
+    setSelectedVideo(null);
+    setAiResult(null);
+    setUploadError(null);
+    setIncidentSaveError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        setUploadError('The selected file could not be read.');
+        return;
+      }
+      const result = reader.result;
+      if (isImage) {
+        setSelectedImage(result);
+        setSelectedVideo(null);
+      } else {
+        setSelectedVideo(result);
+        setSelectedImage(null);
+      }
+      setAiResult(null);
+    };
+    reader.onerror = () => setUploadError('The selected file could not be read.');
+    reader.readAsDataURL(file);
+  };
+
+  // Run a security review against the uploaded frame or video
+  const runSecurityReviewAnalysis = async () => {
+    if (!selectedImage && !selectedVideo) return;
+
+    setAnalyzing(true);
+    setIncidentSaveError(null);
+    try {
+      const payload: { camera_id: number; prompt?: string; image?: string; video?: string; content_type?: 'video' } = {
+        camera_id: selectedCameraId,
+        prompt: customPrompt.trim() || undefined
+      };
+
+      if (selectedImage) {
+        payload.image = selectedImage;
+      } else if (selectedVideo) {
+        payload.video = selectedVideo;
+        payload.content_type = 'video';
+      }
+
+      const response = await fetch('/api/ai/analyze-frame', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify(payload)
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Security review failed.');
+      }
+      setAiResult(data);
+
+      if (data.threat_detected && ['Weapon Detected', 'Fall/Collapse'].includes(data.incident_type)) {
+        try {
+          await onTriggerWebhook(selectedCameraId, data.incident_type, data.confidence_score);
+        } catch (error) {
+          setIncidentSaveError(error instanceof Error ? error.message : 'The detection was analyzed but could not be saved as an incident.');
+        }
+      }
+    } catch (err) {
+      console.error("Security review failed:", err);
+      setAiResult({ error: err instanceof Error ? err.message : 'Analysis failed. Please try again.' });
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const triggerSimulation = async (cameraId: number, incidentType: 'Weapon Detected' | 'Fall/Collapse', confidence: number) => {
+    setIncidentSaveError(null);
+    try {
+      await onTriggerWebhook(cameraId, incidentType, confidence);
+    } catch (error) {
+      setIncidentSaveError(error instanceof Error ? error.message : 'The test detection could not be saved as an incident.');
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      
+      {/* Header Banner */}
+      <div className="bg-gradient-to-r from-purple-950/80 via-slate-900 to-slate-900 border border-purple-800/40 p-5 rounded-2xl shadow-xl flex items-center justify-between">
+        <div className="space-y-1">
+          <div className="flex items-center space-x-2">
+            <Sparkles className="w-5 h-5 text-purple-400 animate-pulse" />
+            <h2 className="text-lg font-bold text-slate-100">Security Review Lab</h2>
+          </div>
+          <p className="text-xs text-slate-400">
+            Upload footage or frame snapshots to review event confidence, assess risk indicators, and validate response workflows before escalation.
+          </p>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        
+        {/* Left Column: Image/Video Frame Upload & Analysis Trigger */}
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+          <h3 className="text-sm font-bold text-slate-200 flex items-center space-x-2">
+            <Upload className="w-4 h-4 text-blue-400" />
+            <span>Upload Test Footage or Frame Snapshot</span>
+          </h3>
+
+          {/* Upload Area */}
+          <div className="border-2 border-dashed border-slate-800 hover:border-slate-700 rounded-xl p-6 text-center bg-slate-950/50 flex flex-col items-center justify-center space-y-3 cursor-pointer relative">
+            <input
+              type="file"
+              accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"
+              onChange={handleFileChange}
+              className="absolute inset-0 opacity-0 cursor-pointer"
+            />
+            
+            {selectedImage ? (
+              <div className="aspect-video w-full max-h-56 overflow-hidden rounded-lg relative">
+                <img src={selectedImage} alt="Uploaded Frame" className="w-full h-full object-cover" />
+                <div className="absolute top-2 right-2 bg-slate-950/80 text-emerald-400 text-[10px] font-mono px-2 py-0.5 rounded">
+                  Image Loaded
+                </div>
+              </div>
+            ) : selectedVideo ? (
+              <div className="aspect-video w-full max-h-56 overflow-hidden rounded-lg relative bg-slate-950">
+                <video src={selectedVideo} controls className="w-full h-full object-cover" />
+                <div className="absolute top-2 right-2 bg-slate-950/80 text-blue-400 text-[10px] font-mono px-2 py-0.5 rounded">
+                  Video Loaded
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="p-3 bg-slate-900 rounded-full text-slate-400 border border-slate-800">
+                  <Upload className="w-6 h-6" />
+                </div>
+                <div>
+                  <span className="text-xs font-semibold text-slate-200 block">Click or Drag File</span>
+                  <span className="text-[10px] text-slate-500">JPEG, PNG, WebP, MP4, WebM, or MOV · Max 14 MB</span>
+                </div>
+              </>
+            )}
+          </div>
+          {uploadError && (
+            <div role="alert" className="rounded-lg border border-red-800 bg-red-950/40 px-3 py-2 text-xs text-red-300">
+              {uploadError}
+            </div>
+          )}
+
+          {/* Target Camera Selection */}
+          <div className="flex items-center space-x-3">
+            <label className="text-xs text-slate-400 font-medium">Assign Camera:</label>
+            <select
+              value={selectedCameraId}
+              onChange={(e) => setSelectedCameraId(parseInt(e.target.value, 10))}
+              className="bg-slate-950 border border-slate-800 text-xs text-slate-200 rounded-lg px-3 py-1.5 focus:outline-none"
+            >
+              <option value={1}>Camera 1: Main Entrance Lobby</option>
+              <option value={2}>Camera 2: West Parking Structure</option>
+              <option value={3}>Camera 3: Server Room Corridor</option>
+              <option value={4}>Camera 4: Executive Elevators</option>
+            </select>
+          </div>
+
+          {/* Run Security Review Button */}
+          <button
+            onClick={runSecurityReviewAnalysis}
+            disabled={(!selectedImage && !selectedVideo) || analyzing}
+            className={`w-full py-2.5 rounded-xl text-xs font-bold flex items-center justify-center space-x-2 transition-all shadow-lg ${
+              (!selectedImage && !selectedVideo) || analyzing
+                ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                : 'bg-purple-600 hover:bg-purple-500 text-white shadow-purple-900/30'
+            }`}
+          >
+            {analyzing ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin text-purple-300" />
+                <span>Running security review assessment...</span>
+              </>
+            ) : (
+              <>
+                <Sparkles className="w-4 h-4" />
+                <span>Run Security Review</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* Right Column: AI Analysis Results Output */}
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+          <h3 className="text-sm font-bold text-slate-200 flex items-center space-x-2">
+            <Cpu className="w-4 h-4 text-purple-400" />
+            <span>Threat Review Results</span>
+          </h3>
+
+          {aiResult?.error ? (
+            <div className="py-8 px-4 text-center">
+              <div className="bg-red-950/50 border border-red-800 rounded-lg p-4">
+                <span className="text-red-200 text-xs">{aiResult.error}</span>
+              </div>
+            </div>
+          ) : aiResult ? (
+            <div className="space-y-4 text-xs">
+              
+              {/* Verdict Header */}
+              <div className={`p-4 rounded-xl border flex items-start space-x-3 ${
+                aiResult.threat_detected
+                  ? 'bg-red-950/50 border-red-800 text-red-200'
+                  : 'bg-emerald-950/50 border-emerald-800 text-emerald-200'
+              }`}>
+                {aiResult.threat_detected ? (
+                  <ShieldAlert className="w-6 h-6 text-red-400 shrink-0 mt-0.5 animate-pulse" />
+                ) : (
+                  <CheckCircle2 className="w-6 h-6 text-emerald-400 shrink-0 mt-0.5" />
+                )}
+                <div>
+                  <div className="font-bold text-sm">
+                    {aiResult.threat_detected ? `THREAT DETECTED: ${aiResult.incident_type}` : 'NO THREAT DETECTED'}
+                  </div>
+                  <p className="mt-1 text-slate-300 text-[11px] leading-relaxed">
+                    {aiResult.analysis_summary}
+                  </p>
+                </div>
+              </div>
+
+              {/* Confidence & Severity */}
+              <div className="grid grid-cols-2 gap-3 bg-slate-950 p-3 rounded-xl border border-slate-800">
+                <div>
+                  <span className="block text-[10px] text-slate-500 uppercase">Confidence Score</span>
+                  <span className="text-sm font-mono font-bold text-emerald-400">
+                    {((aiResult.confidence_score || 0.94) * 100).toFixed(1)}%
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-slate-500 uppercase">Severity Level</span>
+                  <span className={`text-xs font-bold uppercase ${
+                    aiResult.severity === 'CRITICAL' ? 'text-red-400' : 'text-amber-400'
+                  }`}>
+                    {aiResult.severity || 'MEDIUM'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Recommended Action Items */}
+              {aiResult.recommended_actions && (
+                <div className="space-y-1.5">
+                  <span className="font-bold text-slate-300">Recommended Dispatch Protocols:</span>
+                  <ul className="space-y-1 pl-4 list-disc text-slate-400 text-[11px]">
+                    {aiResult.recommended_actions.map((act: string, idx: number) => (
+                      <li key={idx}>{act}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+            </div>
+          ) : (
+            <div className="py-16 text-center text-slate-500 text-xs">
+              <Crosshair className="w-8 h-8 mx-auto mb-2 text-slate-600" />
+              <span>Upload an image or video and run a review to assess the detected security event.</span>
+            </div>
+          )}
+          {incidentSaveError && (
+            <div role="alert" className="rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+              {incidentSaveError}
+            </div>
+          )}
+
+        </div>
+
+      </div>
+
+      {/* Manual Webhook Pipeline Testing Cards */}
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3">
+        <h3 className="text-sm font-bold text-slate-200">Incident Simulation Controls</h3>
+        <p className="text-xs text-slate-400">
+          Use the controls below to test response workflows and verify event logging, escalation, and live status updates.
+        </p>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+          <button
+            onClick={() => void triggerSimulation(1, 'Weapon Detected', 0.945)}
+            className="p-3 bg-red-950/60 hover:bg-red-900/80 border border-red-800/80 rounded-xl text-left transition-all group"
+          >
+            <div className="flex items-center justify-between text-xs font-bold text-red-300">
+              <span>Trigger YOLOv8 Handgun Webhook (Cam 1)</span>
+              <Sparkles className="w-4 h-4 text-red-400 group-hover:scale-110 transition-transform" />
+            </div>
+            <p className="text-[10px] text-red-400/80 mt-1">Dispatches Handgun detection payload with 94.5% confidence score.</p>
+          </button>
+
+          <button
+            onClick={() => void triggerSimulation(2, 'Fall/Collapse', 0.882)}
+            className="p-3 bg-amber-950/60 hover:bg-amber-900/80 border border-amber-800/80 rounded-xl text-left transition-all group"
+          >
+            <div className="flex items-center justify-between text-xs font-bold text-amber-300">
+              <span>Trigger PoseNet Fall/Collapse Webhook (Cam 2)</span>
+              <Sparkles className="w-4 h-4 text-amber-400 group-hover:scale-110 transition-transform" />
+            </div>
+            <p className="text-[10px] text-amber-400/80 mt-1">Dispatches Fall/Collapse detection payload with 88.2% confidence score.</p>
+          </button>
+        </div>
+      </div>
+
+    </div>
+  );
+};

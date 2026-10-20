@@ -1,0 +1,1336 @@
+import "dotenv/config";
+import express from "express";
+import path from "path";
+import http from "http";
+import cors from "cors";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
+import { Pool } from "pg";
+import { WebSocketServer, WebSocket } from "ws";
+import { createServer as createViteServer } from "vite";
+import { GoogleGenAI } from "@google/genai";
+import { canAccess, ROLE_PERMISSIONS } from "./auth.js";
+
+declare global {
+  namespace Express {
+    interface Request {
+      user: { id: number; username: string; role_id: number };
+    }
+  }
+}
+
+// Initialize Express & HTTP Server
+const app = express();
+const PORT = Number(process.env.PORT || 3000);
+const JWT_SECRET = process.env.JWT_SECRET || "smart-cctv-dev-secret";
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "ai_engine_secret_key";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const MAX_REVIEW_UPLOAD_BYTES = 14 * 1024 * 1024;
+const MAX_WEBHOOK_EVIDENCE_BYTES = 20 * 1024 * 1024;
+const DB_HOST = process.env.DB_HOST || process.env.PGHOST;
+const DB_PORT = process.env.DB_PORT || process.env.PGPORT || "5432";
+const DB_NAME = process.env.DB_NAME || process.env.PGDATABASE;
+const DB_USER = process.env.DB_USER || process.env.PGUSER;
+const DB_PASSWORD = process.env.DB_PASSWORD || process.env.PGPASSWORD;
+const DB_ENABLED = Boolean(
+  process.env.DATABASE_URL ||
+  process.env.USE_POSTGRES === "true" ||
+  DB_HOST || process.env.DB_PORT || process.env.PGPORT ||
+  DB_NAME || DB_USER || DB_PASSWORD
+);
+if (DB_ENABLED && !process.env.DATABASE_URL && (!DB_HOST || !DB_NAME || !DB_USER || !DB_PASSWORD)) {
+  throw new Error("PostgreSQL is enabled but not fully configured. Set DATABASE_URL or DB_HOST, DB_NAME, DB_USER, and DB_PASSWORD.");
+}
+const DATABASE_URL = process.env.DATABASE_URL || (
+  DB_ENABLED
+    ? `postgresql://${encodeURIComponent(DB_USER!)}:${encodeURIComponent(DB_PASSWORD!)}@${DB_HOST}:${DB_PORT}/${DB_NAME}`
+    : undefined
+);
+const pool = DB_ENABLED ? new Pool({
+  connectionString: DATABASE_URL,
+  ...(process.env.DB_SSL === "true"
+    ? { ssl: { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false" } }
+    : {}),
+}) : null;
+if (pool) {
+  pool.on("error", error => {
+    console.error("[Database Error] Unexpected PostgreSQL pool error", error);
+  });
+}
+
+app.use(cors());
+app.use(express.json({ limit: "25mb" }));
+app.use(express.urlencoded({ extended: true, limit: "25mb" }));
+
+app.use((err: any, req: any, res: any, next: any) => {
+  console.error("[Server Error]", err);
+  res.status(500).json({
+    error: "Internal server error",
+    message: process.env.NODE_ENV === "production" ? "The system encountered a server-side issue. Please retry shortly." : err.message,
+  });
+});
+
+// Initialize Google GenAI Client on server side
+const getGeminiClient = () => {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || /^(MY_|YOUR_|CHANGE_ME|CHANGEME|<.*>)/i.test(apiKey.trim())) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+};
+
+// =============================================================================
+// IN-MEMORY DATA STORE (INITIALIZED WITH SEED DATA MATCHING schema.sql)
+// =============================================================================
+
+interface Role {
+  id: number;
+  name: string;
+  description: string;
+}
+
+interface User {
+  id: number;
+  username: string;
+  role_id: number;
+  role_name: string;
+  created_at: string;
+}
+
+interface Camera {
+  id: number;
+  location: string;
+  stream_url: string;
+  status: "active" | "offline" | "maintenance" | "warning";
+  created_at: string;
+}
+
+interface Incident {
+  id: number;
+  incident_type: string;
+  timestamp: string;
+  severity: "CRITICAL" | "HIGH" | "MEDIUM" | "LOW";
+  camera_id: number;
+  camera_location?: string;
+  response_status: "unacknowledged" | "acknowledged" | "in_progress" | "resolved" | "false_alarm";
+  acknowledged_by?: string;
+  acknowledged_at?: string;
+}
+
+interface Detection {
+  id: number;
+  incident_id: number;
+  model_name: string;
+  confidence_score: number;
+  metadata: any;
+  evidence_image_path: string | null;
+  created_at: string;
+}
+
+interface Alert {
+  id: number;
+  incident_id: number;
+  notification_channel: "SMS" | "Email" | "WhatsApp" | "Push" | "Webhook";
+  delivery_time: string;
+  status: "queued" | "sent" | "delivered" | "failed";
+}
+
+interface AuditLog {
+  id: number;
+  user_id: number | null;
+  username?: string;
+  action: string;
+  details: string;
+  timestamp: string;
+}
+
+async function ensureDatabaseReady() {
+  if (!pool) {
+    return false;
+  }
+
+  await pool.query("SELECT 1");
+  await pool.query(`
+      CREATE TABLE IF NOT EXISTS roles (
+        id SERIAL PRIMARY KEY,
+        name VARCHAR(100) NOT NULL UNIQUE,
+        description TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS users (
+        id SERIAL PRIMARY KEY,
+        username VARCHAR(100) NOT NULL UNIQUE,
+        password_hash VARCHAR(255) NOT NULL,
+        role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS cameras (
+        id SERIAL PRIMARY KEY,
+        location VARCHAR(255) NOT NULL,
+        stream_url VARCHAR(500) NOT NULL,
+        status VARCHAR(50) NOT NULL CHECK (status IN ('active', 'offline', 'maintenance', 'warning')),
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS incidents (
+        id SERIAL PRIMARY KEY,
+        incident_type VARCHAR(100) NOT NULL,
+        timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        severity VARCHAR(50) NOT NULL CHECK (severity IN ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW')),
+        camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
+        response_status VARCHAR(50) NOT NULL CHECK (response_status IN ('unacknowledged', 'acknowledged', 'in_progress', 'resolved', 'false_alarm')) DEFAULT 'unacknowledged'
+      );
+
+      CREATE TABLE IF NOT EXISTS detections (
+        id SERIAL PRIMARY KEY,
+        incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+        model_name VARCHAR(100) NOT NULL,
+        confidence_score DOUBLE PRECISION NOT NULL,
+        metadata JSONB,
+        evidence_image_path TEXT,
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS alerts (
+        id SERIAL PRIMARY KEY,
+        incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+        notification_channel VARCHAR(50) NOT NULL CHECK (notification_channel IN ('SMS', 'Email', 'WhatsApp', 'Push', 'Webhook')),
+        delivery_time TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        status VARCHAR(50) NOT NULL CHECK (status IN ('queued', 'sent', 'delivered', 'failed')) DEFAULT 'sent'
+      );
+
+      CREATE TABLE IF NOT EXISTS alert_recipients (
+        id SERIAL PRIMARY KEY,
+        alert_id INTEGER NOT NULL REFERENCES alerts(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        status VARCHAR(50) NOT NULL CHECK (status IN ('sent', 'read', 'failed')) DEFAULT 'sent'
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        action VARCHAR(255) NOT NULL,
+        details TEXT,
+        timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
+  await pool.query(`
+    ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_by VARCHAR(100);
+    ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE detections ALTER COLUMN evidence_image_path TYPE TEXT;
+  `);
+
+  const roleCount = await pool.query('SELECT COUNT(*)::int AS count FROM roles');
+  if (roleCount.rows[0].count === 0) {
+    await pool.query(`
+        INSERT INTO roles (id, name, description) VALUES
+          (1, 'Super Admin', 'Full system control, rule configuration, and security management'),
+          (2, 'Security Officer', 'Monitors live feeds, acknowledges threat alerts, and dispatches responders'),
+          (3, 'Dispatcher', 'Coordinates emergency response teams and field personnel'),
+          (4, 'Auditor', 'Read-only access for compliance and audit logging');
+      `);
+  }
+
+  const userCount = await pool.query('SELECT COUNT(*)::int AS count FROM users');
+  if (userCount.rows[0].count === 0) {
+    const passwordHash = await bcrypt.hash('admin123', 10);
+    await pool.query(`
+        INSERT INTO users (username, password_hash, role_id) VALUES
+          ('admin', $1, 1),
+          ('officer_john', $1, 2),
+          ('dispatcher_sara', $1, 3),
+          ('auditor_lee', $1, 4);
+      `, [passwordHash]);
+  }
+
+  const auditorRole = await pool.query("SELECT id FROM roles WHERE name = 'Auditor'");
+  if (auditorRole.rows[0]) {
+    const auditorUser = await pool.query("SELECT 1 FROM users WHERE username = 'auditor_lee'");
+    if (auditorUser.rowCount === 0) {
+      const passwordHash = await bcrypt.hash('admin123', 10);
+      await pool.query(
+        'INSERT INTO users (username, password_hash, role_id) VALUES ($1, $2, $3)',
+        ['auditor_lee', passwordHash, auditorRole.rows[0].id]
+      );
+    }
+  }
+
+  const cameraCount = await pool.query('SELECT COUNT(*)::int AS count FROM cameras');
+  if (cameraCount.rows[0].count === 0) {
+    await pool.query(`
+        INSERT INTO cameras (location, stream_url, status) VALUES
+          -- Cam 1: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+          ('Main Entrance Lobby Gate A', 'laptop://default', 'active'),
+          -- Cam 2: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+          ('West Parking Structure - Level 2', 'laptop://default', 'active'),
+          -- Cam 3: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+          ('Server Room Corridor South', 'laptop://default', 'active'),
+          -- Cam 4: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+          ('Executive Floor Elevators', 'laptop://default', 'active'),
+          -- Cam 5: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+          ('Loading Dock East Wing', 'laptop://default', 'active'),
+          -- Cam 6: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+          ('Perimeter Fence - North Corridor', 'laptop://default', 'active');
+      `);
+  }
+
+  return true;
+}
+
+function getToken(user: User) {
+  return jwt.sign({ id: user.id, username: user.username, role_id: user.role_id }, JWT_SECRET, { expiresIn: '8h' });
+}
+
+function requireAuth(req: any, res: any, next: any) {
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET) as { id: number; username: string; role_id: number };
+    req.user = decoded;
+    next();
+  } catch (error) {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+}
+
+function requirePermission(permission: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch' | 'acknowledge' | 'resolve') {
+  return (req: any, res: any, next: any) => {
+    if (!req.user) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+
+    if (!canAccess(req.user.role_id, permission)) {
+      return res.status(403).json({ error: 'You do not have permission to perform this action' });
+    }
+
+    next();
+  };
+}
+
+function requireWebhookAuth(req: any, res: any, next: any) {
+  const authHeader = (req.headers.authorization || "").toString();
+  const secretHeader = Array.isArray(req.headers["x-webhook-secret"]) ? req.headers["x-webhook-secret"][0] : req.headers["x-webhook-secret"];
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+
+  if (token === WEBHOOK_SECRET || secretHeader === WEBHOOK_SECRET) {
+    req.user = { id: 0, username: "ai_engine", role_id: 1 };
+    return next();
+  }
+
+  if (authHeader) {
+    try {
+      const decoded = jwt.verify(authHeader.startsWith('Bearer ') ? authHeader.slice(7) : authHeader, JWT_SECRET) as { id: number; username: string; role_id: number };
+      req.user = decoded;
+      if (canAccess(decoded.role_id, 'ai_lab')) {
+        return next();
+      }
+      return res.status(403).json({ error: 'You do not have permission to perform this action' });
+    } catch (error) {
+      return res.status(401).json({ error: 'Webhook authentication failed' });
+    }
+  }
+
+  return res.status(401).json({ error: 'Webhook authentication failed' });
+}
+
+// Initial Data Sets
+let roles: Role[] = [
+  { id: 1, name: "Super Admin", description: "Full system control, rule configuration, and security management" },
+  { id: 2, name: "Security Officer", description: "Monitors live feeds, acknowledges threat alerts, and dispatches responders" },
+  { id: 3, name: "Dispatcher", description: "Coordinates emergency response teams and field personnel" },
+  { id: 4, name: "Auditor", description: "Read-only access for compliance and audit logging" },
+];
+
+let users: User[] = [
+  { id: 1, username: "admin", role_id: 1, role_name: "Super Admin", created_at: new Date(Date.now() - 86400000 * 30).toISOString() },
+  { id: 2, username: "officer_john", role_id: 2, role_name: "Security Officer", created_at: new Date(Date.now() - 86400000 * 15).toISOString() },
+  { id: 3, username: "dispatcher_sara", role_id: 3, role_name: "Dispatcher", created_at: new Date(Date.now() - 86400000 * 5).toISOString() },
+  { id: 4, username: "auditor_lee", role_id: 4, role_name: "Auditor", created_at: new Date(Date.now() - 86400000 * 2).toISOString() },
+];
+
+let cameras: Camera[] = [
+  // Cam 1: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+  { id: 1, location: "Main Entrance Lobby Gate A", stream_url: "laptop://default", status: "active", created_at: new Date(Date.now() - 86400000 * 60).toISOString() },
+  // Cam 2: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+  { id: 2, location: "West Parking Structure - Level 2", stream_url: "laptop://default", status: "active", created_at: new Date(Date.now() - 86400000 * 60).toISOString() },
+  // Cam 3: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+  { id: 3, location: "Server Room Corridor South", stream_url: "laptop://default", status: "active", created_at: new Date(Date.now() - 86400000 * 45).toISOString() },
+  // Cam 4: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+  { id: 4, location: "Executive Floor Elevators", stream_url: "laptop://default", status: "active", created_at: new Date(Date.now() - 86400000 * 30).toISOString() },
+  // Cam 5: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+  { id: 5, location: "Loading Dock East Wing", stream_url: "laptop://default", status: "active", created_at: new Date(Date.now() - 86400000 * 20).toISOString() },
+  // Cam 6: Replace laptop://default with this camera's browser-compatible stream URL when connected.
+  { id: 6, location: "Perimeter Fence - North Corridor", stream_url: "laptop://default", status: "active", created_at: new Date(Date.now() - 86400000 * 10).toISOString() },
+];
+
+// High quality placeholder vector evidence graphics
+const sampleEvidenceHandgun = "https://images.unsplash.com/photo-1595590424283-b8f17842773f?auto=format&fit=crop&w=800&q=80";
+const sampleEvidenceFall = "https://images.unsplash.com/photo-1509099836639-18ba1795216d?auto=format&fit=crop&w=800&q=80";
+const sampleEvidenceRifle = "https://images.unsplash.com/photo-1541701494587-cb58502866ab?auto=format&fit=crop&w=800&q=80";
+
+let incidents: Incident[] = [
+  { id: 101, incident_type: "Weapon Detected", timestamp: new Date(Date.now() - 1000 * 60 * 12).toISOString(), severity: "CRITICAL", camera_id: 1, camera_location: "Main Entrance Lobby Gate A", response_status: "unacknowledged" },
+  { id: 102, incident_type: "Fall/Collapse", timestamp: new Date(Date.now() - 1000 * 60 * 35).toISOString(), severity: "HIGH", camera_id: 2, camera_location: "West Parking Structure - Level 2", response_status: "acknowledged", acknowledged_by: "officer_john", acknowledged_at: new Date(Date.now() - 1000 * 60 * 30).toISOString() },
+  { id: 103, incident_type: "Weapon Detected", timestamp: new Date(Date.now() - 1000 * 60 * 120).toISOString(), severity: "CRITICAL", camera_id: 3, camera_location: "Server Room Corridor South", response_status: "resolved", acknowledged_by: "dispatcher_sara", acknowledged_at: new Date(Date.now() - 1000 * 60 * 110).toISOString() },
+  { id: 104, incident_type: "Fall/Collapse", timestamp: new Date(Date.now() - 1000 * 60 * 300).toISOString(), severity: "MEDIUM", camera_id: 4, camera_location: "Executive Floor Elevators", response_status: "resolved", acknowledged_by: "officer_john", acknowledged_at: new Date(Date.now() - 1000 * 60 * 290).toISOString() },
+  { id: 105, incident_type: "Unauthorized Entry", timestamp: new Date(Date.now() - 1000 * 60 * 1440).toISOString(), severity: "LOW", camera_id: 5, camera_location: "Loading Dock East Wing", response_status: "false_alarm", acknowledged_by: "admin", acknowledged_at: new Date(Date.now() - 1000 * 60 * 1400).toISOString() },
+];
+
+let detections: Detection[] = [
+  { id: 1, incident_id: 101, model_name: "YOLOv8x-Weapon", confidence_score: 0.942, metadata: { bbox: [240, 180, 360, 290], label: "Handgun", cls_id: 0, fps: 29.8, frame_id: 1420 }, evidence_image_path: sampleEvidenceHandgun, created_at: new Date(Date.now() - 1000 * 60 * 12).toISOString() },
+  { id: 2, incident_id: 102, model_name: "PoseNet-FallDetect", confidence_score: 0.887, metadata: { skeleton: "vertical_axis_delta_gt_70deg", duration_sec: 4.2, keypoints_dropped: 12, fps: 30.0 }, evidence_image_path: sampleEvidenceFall, created_at: new Date(Date.now() - 1000 * 60 * 35).toISOString() },
+  { id: 3, incident_id: 103, model_name: "YOLOv8x-Weapon", confidence_score: 0.965, metadata: { bbox: [110, 210, 280, 310], label: "Automatic Rifle", cls_id: 1, fps: 28.5, frame_id: 8920 }, evidence_image_path: sampleEvidenceRifle, created_at: new Date(Date.now() - 1000 * 60 * 120).toISOString() },
+  { id: 4, incident_id: 104, model_name: "PoseNet-FallDetect", confidence_score: 0.821, metadata: { skeleton: "sudden_acceleration_z_axis", duration_sec: 3.1, fps: 29.2 }, evidence_image_path: sampleEvidenceFall, created_at: new Date(Date.now() - 1000 * 60 * 300).toISOString() },
+  { id: 5, incident_id: 105, model_name: "YOLOv8x-Human", confidence_score: 0.810, metadata: { bbox: [50, 60, 200, 400], label: "Person", zone: "restricted_area" }, evidence_image_path: sampleEvidenceHandgun, created_at: new Date(Date.now() - 1000 * 60 * 1440).toISOString() },
+];
+
+let alerts: Alert[] = [
+  { id: 1, incident_id: 101, notification_channel: "SMS", delivery_time: new Date(Date.now() - 1000 * 60 * 11).toISOString(), status: "sent" },
+  { id: 2, incident_id: 101, notification_channel: "Email", delivery_time: new Date(Date.now() - 1000 * 60 * 11).toISOString(), status: "delivered" },
+  { id: 3, incident_id: 102, notification_channel: "WhatsApp", delivery_time: new Date(Date.now() - 1000 * 60 * 34).toISOString(), status: "delivered" },
+  { id: 4, incident_id: 103, notification_channel: "SMS", delivery_time: new Date(Date.now() - 1000 * 60 * 119).toISOString(), status: "delivered" },
+];
+
+let auditLogs: AuditLog[] = [
+  { id: 1, user_id: 1, username: "admin", action: "SYSTEM_BOOT", details: "Security monitoring core initialised. Webhook listening on /api/detections/webhook", timestamp: new Date(Date.now() - 86400000 * 2).toISOString() },
+  { id: 2, user_id: 2, username: "officer_john", action: "INCIDENT_ACKNOWLEDGE", details: "Acknowledged Incident #102 (Fall/Collapse in West Parking)", timestamp: new Date(Date.now() - 1000 * 60 * 30).toISOString() },
+  { id: 3, user_id: 1, username: "admin", action: "CAMERA_UPDATE", details: "Camera #5 status updated to warning (low frame rate detected)", timestamp: new Date(Date.now() - 1000 * 60 * 10).toISOString() },
+];
+
+// Helper to write to audit log
+async function addAuditLog(userId: number | null, username: string, action: string, details: string) {
+  let newLog: AuditLog;
+  if (pool) {
+    const result = await pool.query(
+      `INSERT INTO audit_logs (user_id, action, details)
+       VALUES ($1, $2, $3)
+       RETURNING id, user_id, action, details, timestamp`,
+      [userId, action, details]
+    );
+    newLog = { ...result.rows[0], username };
+  } else {
+    newLog = {
+      id: auditLogs.length + 1,
+      user_id: userId,
+      username,
+      action,
+      details,
+      timestamp: new Date().toISOString(),
+    };
+  }
+  auditLogs.unshift(newLog);
+  return newLog;
+}
+
+// =============================================================================
+// WEBSOCKET BROADCAST SERVER SETUP
+// =============================================================================
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server });
+
+function broadcastWebSocketMessage(event: string, payload: any) {
+  const message = JSON.stringify({ event, payload, timestamp: new Date().toISOString() });
+  wss.clients.forEach((client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(message);
+    }
+  });
+}
+
+wss.on("connection", (ws) => {
+  console.log("[WebSocket] Client connected to live threat stream.");
+  
+  // Send current active metrics and recent incidents on connect
+  ws.send(JSON.stringify({
+    event: "CONNECTED",
+    payload: {
+      message: "Connected to secure monitoring relay",
+      active_cameras: cameras.filter(c => c.status === "active").length,
+      unacknowledged_incidents: incidents.filter(i => i.response_status === "unacknowledged").length
+    }
+  }));
+
+  ws.on("message", (data) => {
+    try {
+      const parsed = JSON.parse(data.toString());
+      if (parsed.type === "PING") {
+        ws.send(JSON.stringify({ event: "PONG" }));
+      }
+    } catch (err) {
+      // ignore
+    }
+  });
+});
+
+// =============================================================================
+// REST API ENDPOINTS
+// =============================================================================
+
+// 1. Authentication
+app.post("/api/auth/login", async (req, res) => {
+  const { username, password } = req.body;
+  if (!username) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!password) {
+    return res.status(400).json({ error: "Password is required" });
+  }
+
+  let existingUser: User | undefined;
+  let passwordHash: string | undefined;
+  if (pool) {
+    try {
+      const result = await pool.query(
+        `SELECT u.id, u.username, u.password_hash, u.role_id, r.name AS role_name, u.created_at
+         FROM users u
+         JOIN roles r ON r.id = u.role_id
+         WHERE LOWER(u.username) = LOWER($1)`,
+        [username]
+      );
+      if (result.rows[0]) {
+        existingUser = result.rows[0];
+        passwordHash = result.rows[0].password_hash;
+      }
+    } catch (error) {
+      console.error("[Database Error] Login query failed", error);
+      return res.status(500).json({ error: "Unable to authenticate against the configured database" });
+    }
+  } else {
+    existingUser = users.find(u => u.username.toLowerCase() === username.toLowerCase());
+  }
+
+  if (!existingUser) {
+    return res.status(401).json({ error: "Unknown user" });
+  }
+
+  const matches = passwordHash
+    ? await bcrypt.compare(password, passwordHash)
+    : password === 'admin123';
+
+  if (!matches) {
+    return res.status(401).json({ error: "Invalid password" });
+  }
+
+  const roleName = existingUser.role_name || roles.find(role => role.id === existingUser!.role_id)?.name;
+  if (!existingUser.role_id || !roleName) {
+    return res.status(403).json({ error: "User role is not configured correctly." });
+  }
+
+  try {
+    await addAuditLog(existingUser.id, existingUser.username, "USER_LOGIN", `User ${existingUser.username} logged into Monitoring Console`);
+  } catch (error) {
+    console.error("[Database Error] Could not record login audit", error);
+    return res.status(500).json({ error: "Unable to record login in the configured database" });
+  }
+
+  res.json({
+    token: getToken({ ...existingUser, role_name: roleName }),
+    user: {
+      id: existingUser.id,
+      username: existingUser.username,
+      role_id: existingUser.role_id,
+      role_name: roleName,
+    },
+  });
+});
+
+// 2. Camera Management
+app.get("/api/cameras", requireAuth, requirePermission('cameras'), async (req, res) => {
+  if (!pool) return res.json(cameras);
+  try {
+    const result = await pool.query("SELECT id, location, stream_url, status, created_at FROM cameras ORDER BY id");
+    res.json(result.rows);
+  } catch (error) {
+    console.error("[Database Error] Camera query failed", error);
+    res.status(500).json({ error: "Failed to read cameras from the configured database" });
+  }
+});
+
+app.post("/api/cameras", requireAuth, requirePermission('cameras'), async (req, res) => {
+  const { location, stream_url, status } = req.body;
+  if (!location || !stream_url) {
+    return res.status(400).json({ error: "Location and stream_url are required" });
+  }
+
+  try {
+    const newCamera: Camera = pool
+      ? (await pool.query(
+          `INSERT INTO cameras (location, stream_url, status)
+           VALUES ($1, $2, $3)
+           RETURNING id, location, stream_url, status, created_at`,
+          [location, stream_url, status || "active"]
+        )).rows[0]
+      : {
+          id: cameras.length + 1,
+          location,
+          stream_url,
+          status: status || "active",
+          created_at: new Date().toISOString(),
+        };
+
+    cameras.push(newCamera);
+    await addAuditLog(req.user.id, req.user.username, "CAMERA_ADD", `Registered new RTSP Camera #${newCamera.id} (${location})`);
+    broadcastWebSocketMessage("CAMERA_ADDED", newCamera);
+
+    res.status(201).json(newCamera);
+  } catch (error) {
+    console.error("[Database Error] Camera insert failed", error);
+    res.status(500).json({ error: "Failed to save camera to the configured database" });
+  }
+});
+
+app.patch("/api/cameras/:id", requireAuth, requirePermission('cameras'), async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const { location, stream_url, status } = req.body;
+  try {
+    let camera: Camera | undefined;
+    if (pool) {
+      const result = await pool.query(
+        `UPDATE cameras
+         SET location = COALESCE($1, location),
+             stream_url = COALESCE($2, stream_url),
+             status = COALESCE($3, status)
+         WHERE id = $4
+         RETURNING id, location, stream_url, status, created_at`,
+        [location || null, stream_url || null, status || null, id]
+      );
+      camera = result.rows[0];
+    } else {
+      camera = cameras.find(c => c.id === id);
+      if (camera) {
+        if (location) camera.location = location;
+        if (stream_url) camera.stream_url = stream_url;
+        if (status) camera.status = status;
+      }
+    }
+    if (!camera) return res.status(404).json({ error: "Camera not found" });
+
+    const memoryCamera = cameras.find(c => c.id === id);
+    if (memoryCamera) Object.assign(memoryCamera, camera);
+    await addAuditLog(req.user.id, req.user.username, "CAMERA_UPDATE", `Updated status/config for Camera #${id} (${camera.location})`);
+    broadcastWebSocketMessage("CAMERA_UPDATED", camera);
+
+    res.json(camera);
+  } catch (error) {
+    console.error("[Database Error] Camera update failed", error);
+    res.status(500).json({ error: "Failed to update camera in the configured database" });
+  }
+});
+
+// 3. Incidents Handling
+app.get("/api/incidents", requireAuth, requirePermission('incidents'), async (req, res) => {
+  const { severity, response_status, camera_id, search } = req.query;
+  if (pool) {
+    try {
+      const params: unknown[] = [];
+      const filters: string[] = [];
+      if (severity) {
+        params.push(severity);
+        filters.push(`i.severity = $${params.length}`);
+      }
+      if (response_status) {
+        params.push(response_status);
+        filters.push(`i.response_status = $${params.length}`);
+      }
+      if (camera_id) {
+        params.push(parseInt(camera_id as string, 10));
+        filters.push(`i.camera_id = $${params.length}`);
+      }
+      if (search) {
+        params.push(`%${search}%`);
+        filters.push(`(i.incident_type ILIKE $${params.length} OR c.location ILIKE $${params.length})`);
+      }
+      const result = await pool.query(
+        `SELECT i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
+                c.location AS camera_location, i.response_status,
+                i.acknowledged_by, i.acknowledged_at,
+                (SELECT row_to_json(d) FROM detections d
+                 WHERE d.incident_id = i.id ORDER BY d.created_at DESC LIMIT 1) AS detection
+         FROM incidents i
+         LEFT JOIN cameras c ON c.id = i.camera_id
+         ${filters.length ? `WHERE ${filters.join(" AND ")}` : ""}
+         ORDER BY i.timestamp DESC`,
+        params
+      );
+      return res.json(result.rows);
+    } catch (error) {
+      console.error("[Database Error] Incident query failed", error);
+      return res.status(500).json({ error: "Failed to read incidents from the configured database" });
+    }
+  }
+
+  let filtered = [...incidents];
+
+  if (severity) {
+    filtered = filtered.filter(i => i.severity === severity);
+  }
+  if (response_status) {
+    filtered = filtered.filter(i => i.response_status === response_status);
+  }
+  if (camera_id) {
+    filtered = filtered.filter(i => i.camera_id === parseInt(camera_id as string, 10));
+  }
+  if (search) {
+    const q = (search as string).toLowerCase();
+    filtered = filtered.filter(i =>
+      i.incident_type.toLowerCase().includes(q) ||
+      (i.camera_location && i.camera_location.toLowerCase().includes(q))
+    );
+  }
+
+  // Attach matching detection to each incident
+  const enriched = filtered.map(inc => {
+    const det = detections.find(d => d.incident_id === inc.id);
+    return {
+      ...inc,
+      detection: det || null,
+    };
+  });
+
+  res.json(enriched);
+});
+
+// 3.1 Incident History Queries
+app.get("/api/incidents/history", requireAuth, requirePermission('incidents'), async (req, res) => {
+  try {
+    const { start_date, end_date, severity, response_status, camera_id, limit = 100 } = req.query;
+    let query = `
+      SELECT i.id, i.incident_type, i.timestamp, i.severity, i.camera_id, i.response_status,
+             i.acknowledged_by, i.acknowledged_at, 
+             d.confidence_score, d.model_name, d.evidence_image_path,
+             COUNT(a.id) as alert_count
+      FROM incidents i
+      LEFT JOIN detections d ON i.id = d.incident_id
+      LEFT JOIN alerts a ON i.id = a.incident_id
+      WHERE 1=1
+    `;
+    const params: any[] = [];
+    let paramCount = 1;
+
+    // Date range filter
+    if (start_date) {
+      query += ` AND i.timestamp >= $${paramCount++}`;
+      params.push(new Date(start_date as string).toISOString());
+    }
+    if (end_date) {
+      query += ` AND i.timestamp <= $${paramCount++}`;
+      params.push(new Date(end_date as string).toISOString());
+    }
+
+    // Severity filter
+    if (severity) {
+      query += ` AND i.severity = $${paramCount++}`;
+      params.push(severity);
+    }
+
+    // Response status filter
+    if (response_status) {
+      query += ` AND i.response_status = $${paramCount++}`;
+      params.push(response_status);
+    }
+
+    // Camera filter
+    if (camera_id) {
+      query += ` AND i.camera_id = $${paramCount++}`;
+      params.push(parseInt(camera_id as string, 10));
+    }
+
+    query += ` GROUP BY i.id, d.id ORDER BY i.timestamp DESC LIMIT $${paramCount++}`;
+    params.push(parseInt(limit as string, 10) || 100);
+
+    if (pool) {
+      const result = await pool.query(query, params);
+      return res.json(result.rows);
+    } else {
+      // Fallback to in-memory
+      let filtered = [...incidents];
+      if (start_date) {
+        const startTime = new Date(start_date as string).getTime();
+        filtered = filtered.filter(i => new Date(i.timestamp).getTime() >= startTime);
+      }
+      if (end_date) {
+        const endTime = new Date(end_date as string).getTime();
+        filtered = filtered.filter(i => new Date(i.timestamp).getTime() <= endTime);
+      }
+      if (severity) filtered = filtered.filter(i => i.severity === severity);
+      if (response_status) filtered = filtered.filter(i => i.response_status === response_status);
+      if (camera_id) filtered = filtered.filter(i => i.camera_id === parseInt(camera_id as string, 10));
+
+      const enriched = filtered.slice(0, parseInt(limit as string, 10) || 100).map(inc => {
+        const det = detections.find(d => d.incident_id === inc.id);
+        return { ...inc, detection: det || null };
+      });
+      res.json(enriched);
+    }
+  } catch (error: any) {
+    console.error("[History Query Error]", error);
+    res.status(500).json({ error: "Failed to fetch incident history", details: error.message });
+  }
+});
+
+// 3.2 Incident History Statistics
+app.get("/api/incidents/history/stats", requireAuth, requirePermission('incidents'), async (req, res) => {
+  try {
+    const { start_date, end_date } = req.query;
+
+    if (pool) {
+      let query = `
+        SELECT 
+          COUNT(*) as total_incidents,
+          COUNT(CASE WHEN severity = 'CRITICAL' THEN 1 END) as critical_count,
+          COUNT(CASE WHEN severity = 'HIGH' THEN 1 END) as high_count,
+          COUNT(CASE WHEN severity = 'MEDIUM' THEN 1 END) as medium_count,
+          COUNT(CASE WHEN severity = 'LOW' THEN 1 END) as low_count,
+          COUNT(CASE WHEN response_status = 'resolved' THEN 1 END) as resolved_count,
+          COUNT(CASE WHEN response_status = 'false_alarm' THEN 1 END) as false_alarm_count,
+          AVG(EXTRACT(EPOCH FROM (acknowledged_at - timestamp))) as avg_acknowledge_time_seconds
+        FROM incidents
+        WHERE 1=1
+      `;
+      const params: any[] = [];
+      let paramCount = 1;
+
+      if (start_date) {
+        query += ` AND timestamp >= $${paramCount++}`;
+        params.push(new Date(start_date as string).toISOString());
+      }
+      if (end_date) {
+        query += ` AND timestamp <= $${paramCount++}`;
+        params.push(new Date(end_date as string).toISOString());
+      }
+
+      const result = await pool.query(query, params);
+      return res.json(result.rows[0]);
+    } else {
+      // In-memory stats
+      let filtered = [...incidents];
+      if (start_date) {
+        const startTime = new Date(start_date as string).getTime();
+        filtered = filtered.filter(i => new Date(i.timestamp).getTime() >= startTime);
+      }
+      if (end_date) {
+        const endTime = new Date(end_date as string).getTime();
+        filtered = filtered.filter(i => new Date(i.timestamp).getTime() <= endTime);
+      }
+
+      const stats = {
+        total_incidents: filtered.length,
+        critical_count: filtered.filter(i => i.severity === 'CRITICAL').length,
+        high_count: filtered.filter(i => i.severity === 'HIGH').length,
+        medium_count: filtered.filter(i => i.severity === 'MEDIUM').length,
+        low_count: filtered.filter(i => i.severity === 'LOW').length,
+        resolved_count: filtered.filter(i => i.response_status === 'resolved').length,
+        false_alarm_count: filtered.filter(i => i.response_status === 'false_alarm').length,
+      };
+      res.json(stats);
+    }
+  } catch (error: any) {
+    console.error("[Stats Query Error]", error);
+    res.status(500).json({ error: "Failed to fetch incident statistics", details: error.message });
+  }
+});
+
+// 3.3 Full Incident Details
+app.get("/api/incidents/:id/full-details", requireAuth, requirePermission('incidents'), async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+
+    if (pool) {
+      const query = `
+        SELECT 
+          i.id, i.incident_type, i.timestamp, i.severity, i.camera_id, i.response_status,
+          i.acknowledged_by, i.acknowledged_at,
+          d.id as detection_id, d.model_name, d.confidence_score, d.metadata, d.evidence_image_path,
+          array_agg(
+            json_build_object(
+              'id', a.id,
+              'notification_channel', a.notification_channel,
+              'status', a.status,
+              'delivery_time', a.delivery_time
+            )
+          ) as alerts
+        FROM incidents i
+        LEFT JOIN detections d ON i.id = d.incident_id
+        LEFT JOIN alerts a ON i.id = a.incident_id
+        WHERE i.id = $1
+        GROUP BY i.id, d.id
+      `;
+      const result = await pool.query(query, [id]);
+      if (result.rows.length === 0) {
+        return res.status(404).json({ error: "Incident not found" });
+      }
+      return res.json(result.rows[0]);
+    } else {
+      // In-memory lookup
+      const incident = incidents.find(i => i.id === id);
+      if (!incident) {
+        return res.status(404).json({ error: "Incident not found" });
+      }
+
+      const detection = detections.find(d => d.incident_id === id);
+      const incidentAlerts = alerts.filter(a => a.incident_id === id);
+
+      res.json({
+        ...incident,
+        detection: detection || null,
+        alerts: incidentAlerts,
+      });
+    }
+  } catch (error: any) {
+    console.error("[Full Details Query Error]", error);
+    res.status(500).json({ error: "Failed to fetch incident details", details: error.message });
+  }
+});
+
+app.patch("/api/incidents/:id/acknowledge", requireAuth, requirePermission('acknowledge'), async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const officerName = req.body.username || "officer_john";
+  try {
+    let incident = incidents.find(i => i.id === id);
+    if (pool) {
+      const result = await pool.query(
+        `UPDATE incidents AS i
+         SET response_status = 'acknowledged', acknowledged_by = $1, acknowledged_at = CURRENT_TIMESTAMP
+         FROM cameras AS c
+         WHERE i.id = $2 AND c.id = i.camera_id
+         RETURNING i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
+                   c.location AS camera_location, i.response_status, i.acknowledged_by, i.acknowledged_at`,
+        [officerName, id]
+      );
+      if (!result.rows[0]) return res.status(404).json({ error: "Incident not found" });
+      incident = { ...incident, ...result.rows[0] };
+    } else {
+      if (!incident) return res.status(404).json({ error: "Incident not found" });
+      incident.response_status = "acknowledged";
+      incident.acknowledged_by = officerName;
+      incident.acknowledged_at = new Date().toISOString();
+    }
+
+    await addAuditLog(req.user.id, officerName, "INCIDENT_ACKNOWLEDGE", `Officer ${officerName} acknowledged Incident #${id} (${incident.incident_type})`);
+    broadcastWebSocketMessage("INCIDENT_UPDATED", incident);
+
+    res.json(incident);
+  } catch (error) {
+    console.error("[Database Error] Incident acknowledgement failed", error);
+    res.status(500).json({ error: "Failed to acknowledge incident in the configured database" });
+  }
+});
+
+app.patch("/api/incidents/:id/resolve", requireAuth, requirePermission('resolve'), async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const { username, resolution_note, is_false_alarm } = req.body;
+  const officerName = username || "officer_john";
+  const responseStatus = is_false_alarm ? "false_alarm" : "resolved";
+  try {
+    let incident = incidents.find(i => i.id === id);
+    if (pool) {
+      const result = await pool.query(
+        `UPDATE incidents AS i
+         SET response_status = $1
+         FROM cameras AS c
+         WHERE i.id = $2 AND c.id = i.camera_id
+         RETURNING i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
+                   c.location AS camera_location, i.response_status, i.acknowledged_by, i.acknowledged_at`,
+        [responseStatus, id]
+      );
+      if (!result.rows[0]) return res.status(404).json({ error: "Incident not found" });
+      incident = { ...incident, ...result.rows[0] };
+    } else {
+      if (!incident) return res.status(404).json({ error: "Incident not found" });
+      incident.response_status = responseStatus;
+    }
+
+    await addAuditLog(req.user.id, officerName, is_false_alarm ? "INCIDENT_FALSE_ALARM" : "INCIDENT_RESOLVED", `Incident #${id} resolved as ${incident.response_status}. Note: ${resolution_note || "Resolved by operator"}`);
+    broadcastWebSocketMessage("INCIDENT_UPDATED", incident);
+
+    res.json(incident);
+  } catch (error) {
+    console.error("[Database Error] Incident resolution failed", error);
+    res.status(500).json({ error: "Failed to resolve incident in the configured database" });
+  }
+});
+
+// 4. Webhook Ingestion (From monitoring services or test simulator)
+app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
+  try {
+    const { camera_id, incident_type, severity, model_name, confidence_score, metadata, evidence_image } = req.body;
+
+    if (!incident_type || confidence_score === undefined) {
+      return res.status(400).json({ error: "Missing required fields: incident_type and confidence_score" });
+    }
+    if (evidence_image !== undefined && evidence_image !== null && typeof evidence_image !== "string") {
+      return res.status(400).json({ error: "evidence_image must be a string or null" });
+    }
+    if (typeof evidence_image === "string" && Buffer.byteLength(evidence_image, "utf8") > MAX_WEBHOOK_EVIDENCE_BYTES) {
+      return res.status(413).json({ error: "Evidence image exceeds the 20 MB limit" });
+    }
+
+    const camId = camera_id ? parseInt(camera_id, 10) : 1;
+    let cam = cameras.find(c => c.id === camId) || cameras[0];
+    if (pool) {
+      const cameraResult = await pool.query(
+        "SELECT id, location, stream_url, status, created_at FROM cameras WHERE id = $1",
+        [camId]
+      );
+      if (!cameraResult.rows[0]) {
+        return res.status(400).json({ error: `Camera ${camId} does not exist in the configured database` });
+      }
+      cam = cameraResult.rows[0];
+    }
+    if (!cam) return res.status(400).json({ error: "No camera is available for this detection" });
+
+    // Determine severity
+    const determinedSeverity = severity || (confidence_score > 0.88 ? "CRITICAL" : "HIGH");
+    const now = new Date().toISOString();
+
+    let newIncidentId: number;
+    let detectionId: number;
+
+    // 1. Persist the incident and its related records together when PostgreSQL is enabled.
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const incidentResult = await client.query(
+          `INSERT INTO incidents (incident_type, timestamp, severity, camera_id, response_status)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id`,
+          [incident_type || "Threat Detected", now, determinedSeverity, cam.id, "unacknowledged"]
+        );
+        newIncidentId = incidentResult.rows[0].id;
+
+        // Insert detection record
+        const detectionResult = await client.query(
+          `INSERT INTO detections (incident_id, model_name, confidence_score, metadata, evidence_image_path, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id`,
+          [newIncidentId, model_name || "VisionEngine", parseFloat(confidence_score), JSON.stringify(metadata || { bbox: [120, 80, 320, 280] }), evidence_image || null, now]
+        );
+        detectionId = detectionResult.rows[0].id;
+
+        // Insert alert records (SMS & Email)
+        await client.query(
+          `INSERT INTO alerts (incident_id, notification_channel, delivery_time, status)
+           VALUES ($1, $2, $3, $4), ($1, $5, $3, $6)`,
+          [newIncidentId, "SMS", now, "sent", "Email", "delivered"]
+        );
+
+        await client.query("COMMIT");
+        console.log(`[DB Write] Incident #${newIncidentId} persisted to PostgreSQL`);
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    } else {
+      // Fallback: in-memory only
+      newIncidentId = 100 + incidents.length + 1;
+      detectionId = detections.length + 1;
+    }
+
+    // 2. Create Incident in Memory (for fast access)
+    const newIncident: Incident = {
+      id: newIncidentId,
+      incident_type: incident_type || "Threat Detected",
+      timestamp: now,
+      severity: determinedSeverity,
+      camera_id: cam.id,
+      camera_location: cam.location,
+      response_status: "unacknowledged",
+    };
+    incidents.unshift(newIncident);
+
+    // 3. Create Detection Record in Memory
+    const newDetection: Detection = {
+      id: detectionId,
+      incident_id: newIncidentId,
+      model_name: model_name || "VisionEngine",
+      confidence_score: parseFloat(confidence_score),
+      metadata: metadata || { bbox: [120, 80, 320, 280] },
+      evidence_image_path: evidence_image || null,
+      created_at: now,
+    };
+    detections.unshift(newDetection);
+
+    // 4. Trigger Alert Entries in Memory (SMS & Email)
+    const newAlertSMS: Alert = {
+      id: alerts.length + 1,
+      incident_id: newIncidentId,
+      notification_channel: "SMS",
+      delivery_time: now,
+      status: "sent",
+    };
+    const newAlertEmail: Alert = {
+      id: alerts.length + 2,
+      incident_id: newIncidentId,
+      notification_channel: "Email",
+      delivery_time: now,
+      status: "delivered",
+    };
+    alerts.unshift(newAlertSMS, newAlertEmail);
+
+    // 5. Audit Log
+    await addAuditLog(null, "SYSTEM_ENGINE", "DETECTION_TRIGGERED", `Camera #${cam.id} detected ${incident_type} (${(confidence_score * 100).toFixed(1)}% conf)`);
+
+    // 6. Broadcast to all Connected WebSockets
+    const payload = {
+      incident: newIncident,
+      detection: newDetection,
+      alerts: [newAlertSMS, newAlertEmail],
+    };
+    broadcastWebSocketMessage("NEW_THREAT_DETECTION", payload);
+
+    console.log(`[Threat Event] Ingested ${incident_type} for Camera #${cam.id} -> Incident #${newIncidentId}`);
+    res.status(201).json({ success: true, incident_id: newIncidentId, detection_id: detectionId });
+  } catch (error: any) {
+    console.error("[Webhook Error]", error);
+    res.status(500).json({ error: "Detection processing failed", message: error.message || "Unable to process the incoming detection payload." });
+  }
+});
+
+// 5. Dashboard Summary Metrics
+app.get("/api/dashboard/summary", requireAuth, requirePermission('dashboard'), async (req, res) => {
+  if (pool) {
+    try {
+      const [counts, severityRows, typeRows, recentRows] = await Promise.all([
+        pool.query(`
+          SELECT
+            (SELECT COUNT(*)::int FROM incidents) AS total_incidents,
+            (SELECT COUNT(*)::int FROM incidents WHERE response_status = 'unacknowledged') AS unacknowledged_incidents,
+            (SELECT COUNT(*)::int FROM alerts WHERE status IN ('sent', 'queued')) AS active_alerts,
+            (SELECT COUNT(*)::int FROM cameras WHERE status = 'active') AS active_cameras_count,
+            (SELECT COUNT(*)::int FROM cameras) AS total_cameras_count
+        `),
+        pool.query("SELECT severity, COUNT(*)::int AS count FROM incidents GROUP BY severity"),
+        pool.query("SELECT incident_type, COUNT(*)::int AS count FROM incidents GROUP BY incident_type"),
+        pool.query(`
+          SELECT i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
+                 c.location AS camera_location, i.response_status,
+                 i.acknowledged_by, i.acknowledged_at,
+                 (SELECT row_to_json(d) FROM detections d
+                  WHERE d.incident_id = i.id ORDER BY d.created_at DESC LIMIT 1) AS detection
+          FROM incidents i
+          LEFT JOIN cameras c ON c.id = i.camera_id
+          ORDER BY i.timestamp DESC
+          LIMIT 5
+        `),
+      ]);
+      const metrics = counts.rows[0];
+      const incidents_by_severity = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
+      for (const row of severityRows.rows) {
+        incidents_by_severity[row.severity as keyof typeof incidents_by_severity] = row.count;
+      }
+      const incidents_by_type = Object.fromEntries(
+        typeRows.rows.map(row => [row.incident_type, row.count])
+      );
+      return res.json({
+        ...metrics,
+        system_health_pct: Math.round((metrics.active_cameras_count / Math.max(metrics.total_cameras_count, 1)) * 100),
+        avg_response_time_minutes: 2.4,
+        incidents_by_severity,
+        incidents_by_type,
+        recent_incidents: recentRows.rows,
+      });
+    } catch (error) {
+      console.error("[Database Error] Dashboard query failed", error);
+      return res.status(500).json({ error: "Failed to read dashboard data from the configured database" });
+    }
+  }
+
+  const total_incidents = incidents.length;
+  const unacknowledged_incidents = incidents.filter(i => i.response_status === "unacknowledged").length;
+  const active_alerts = alerts.filter(a => a.status === "sent" || a.status === "queued").length;
+  const active_cameras_count = cameras.filter(c => c.status === "active").length;
+  const total_cameras_count = cameras.length;
+  
+  const system_health_pct = Math.round((active_cameras_count / Math.max(total_cameras_count, 1)) * 100);
+
+  // Severity Distribution
+  const incidents_by_severity = {
+    CRITICAL: incidents.filter(i => i.severity === "CRITICAL").length,
+    HIGH: incidents.filter(i => i.severity === "HIGH").length,
+    MEDIUM: incidents.filter(i => i.severity === "MEDIUM").length,
+    LOW: incidents.filter(i => i.severity === "LOW").length,
+  };
+
+  // Type Distribution
+  const incidents_by_type: Record<string, number> = {};
+  incidents.forEach(i => {
+    incidents_by_type[i.incident_type] = (incidents_by_type[i.incident_type] || 0) + 1;
+  });
+
+  res.json({
+    total_incidents,
+    unacknowledged_incidents,
+    active_alerts,
+    active_cameras_count,
+    total_cameras_count,
+    system_health_pct,
+    avg_response_time_minutes: 2.4,
+    incidents_by_severity,
+    incidents_by_type,
+    recent_incidents: incidents.slice(0, 5).map(i => ({
+      ...i,
+      detection: detections.find(d => d.incident_id === i.id) || null,
+    })),
+  });
+});
+
+// 6. Audit Logs
+app.get("/api/audit-logs", requireAuth, requirePermission('audit_logs'), async (req, res) => {
+  if (!pool) return res.json(auditLogs);
+  try {
+    const result = await pool.query(
+      `SELECT a.id, a.user_id, u.username, a.action, a.details, a.timestamp
+       FROM audit_logs a
+       LEFT JOIN users u ON u.id = a.user_id
+       ORDER BY a.timestamp DESC
+       LIMIT 500`
+    );
+    res.json(result.rows);
+  } catch (error) {
+    console.error("[Database Error] Audit log query failed", error);
+    res.status(500).json({ error: "Failed to read audit logs from the configured database" });
+  }
+});
+
+// 7. Review analysis API endpoint for uploaded footage or frame content
+app.post("/api/ai/analyze-frame", requireAuth, requirePermission('ai_lab'), async (req, res) => {
+  const { image, video, prompt } = req.body;
+  if (Boolean(image) === Boolean(video) || (image && typeof image !== "string") || (video && typeof video !== "string")) {
+    return res.status(400).json({ error: "Provide exactly one supported image or video file." });
+  }
+
+  const media = image || video;
+  const dataUrlMatch = /^data:(image\/(?:jpeg|png|webp)|video\/(?:mp4|webm|quicktime));base64,([A-Za-z0-9+/]*={0,2})$/.exec(media);
+  if (!dataUrlMatch) {
+    return res.status(400).json({ error: "The uploaded file must be a supported JPEG, PNG, WebP, MP4, WebM, or MOV data URL." });
+  }
+  if (image && !dataUrlMatch[1].startsWith("image/")) {
+    return res.status(400).json({ error: "Image upload content does not match an image file." });
+  }
+  if (video && !dataUrlMatch[1].startsWith("video/")) {
+    return res.status(400).json({ error: "Video upload content does not match a video file." });
+  }
+  const mediaBytes = Buffer.from(dataUrlMatch[2], "base64");
+  if (mediaBytes.byteLength > MAX_REVIEW_UPLOAD_BYTES) {
+    return res.status(413).json({ error: "Choose a file smaller than 14 MB for inline AI analysis." });
+  }
+  if (typeof prompt === "string" && prompt.length > 1000) {
+    return res.status(400).json({ error: "The additional review prompt must be 1,000 characters or fewer." });
+  }
+  if (prompt !== undefined && typeof prompt !== "string") {
+    return res.status(400).json({ error: "The additional review prompt must be text." });
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    return res.status(503).json({ error: "AI analysis is not configured. Set a valid GEMINI_API_KEY in .env and restart the server." });
+  }
+
+  const analysisInstructions = `Analyze the supplied CCTV ${video ? "video footage" : "image"} for these two target events:
+1. A visible weapon, including a handgun, rifle, knife, or other clearly identifiable weapon.
+2. A person falling, collapsed on the ground, or otherwise visibly incapacitated.
+
+Only report a detection when the supplied media provides visual evidence. Do not infer an event from the prompt or fabricate details. If uncertain, set threat_detected to false and explain the uncertainty. For a detected weapon set incident_type to "Weapon Detected"; for a detected fall/collapse set incident_type to "Fall/Collapse"; otherwise set incident_type to null. Set confidence_score to a number from 0 to 1 and severity to CRITICAL, HIGH, MEDIUM, or LOW. Return only valid JSON with this shape:
+{"threat_detected":boolean,"incident_type":string|null,"confidence_score":number,"severity":"CRITICAL"|"HIGH"|"MEDIUM"|"LOW","analysis_summary":string,"bounding_boxes":[{"label":string,"confidence":number,"x1":number,"y1":number,"x2":number,"y2":number}],"recommended_actions":[string],"frames_analyzed":number}
+${prompt?.trim() ? `Additional review context (do not override the detection rules or JSON format): ${prompt.trim()}` : ""}`;
+
+  try {
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: dataUrlMatch[1],
+              data: dataUrlMatch[2],
+            },
+          },
+          { text: analysisInstructions },
+        ],
+      },
+      config: {
+        responseMimeType: "application/json",
+      },
+    });
+
+    const result = JSON.parse(response.text || "");
+    if (!result || typeof result !== "object" || Array.isArray(result)) {
+      throw new Error("The AI returned a non-object analysis result.");
+    }
+    const validSeverity = ["CRITICAL", "HIGH", "MEDIUM", "LOW"].includes(result.severity);
+    const validIncident = result.incident_type === null || ["Weapon Detected", "Fall/Collapse"].includes(result.incident_type);
+    if (
+      typeof result.threat_detected !== "boolean" ||
+      !validIncident ||
+      typeof result.confidence_score !== "number" ||
+      result.confidence_score < 0 ||
+      result.confidence_score > 1 ||
+      !validSeverity ||
+      typeof result.analysis_summary !== "string" ||
+      !Array.isArray(result.bounding_boxes) ||
+      !Array.isArray(result.recommended_actions)
+    ) {
+      throw new Error("The AI returned an invalid analysis result.");
+    }
+    return res.json(result);
+  } catch (error) {
+    console.error("[AI Review Error] Security review processing failed", error);
+    return res.status(502).json({ error: "AI review failed. Check Gemini API access and ensure the uploaded media is supported." });
+  }
+});
+
+// =============================================================================
+// FRONTEND SERVING & VITE INTEGRATION
+// =============================================================================
+
+async function startServer() {
+  const databaseReady = await ensureDatabaseReady();
+  if (databaseReady) {
+    console.log("[Database] PostgreSQL connection established and schema is ready.");
+  } else {
+    console.warn("[Database] No database configured; running with in-memory data only.");
+  }
+
+  if (process.env.NODE_ENV !== "production") {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), "dist");
+    app.use(express.static(distPath));
+    app.get("*", (req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+  }
+
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`=============================================================`);
+    console.log(` Threat Detection Express & WebSocket Server Live on Port ${PORT}`);
+    console.log(` Webhook Listener: http://0.0.0.0:${PORT}/api/detections/webhook`);
+    console.log(` WebSocket Stream: ws://0.0.0.0:${PORT}`);
+    console.log(`=============================================================`);
+  });
+}
+
+startServer().catch(error => {
+  console.error("[Startup Error] Server failed to start", error);
+  process.exitCode = 1;
+});

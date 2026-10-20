@@ -1,0 +1,6 @@
+{
+  "name": "AI Threat & Emergency Detection System",
+  "description": "Integrated monitoring system for real-time threat, weapon, fall, and emergency detection using computer vision and automated alerting.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

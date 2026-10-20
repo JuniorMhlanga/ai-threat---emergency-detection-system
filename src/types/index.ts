@@ -1,0 +1,85 @@
+export interface Role {
+  id: number;
+  name: string;
+  description: string;
+}
+
+export interface User {
+  id: number;
+  username: string;
+  role_id: number;
+  role_name: string;
+}
+
+export interface Camera {
+  id: number;
+  location: string;
+  stream_url: string;
+  status: 'active' | 'offline' | 'maintenance' | 'warning';
+  created_at: string;
+}
+
+export interface Detection {
+  id: number;
+  incident_id: number;
+  model_name: string;
+  confidence_score: number;
+  metadata: {
+    bbox?: number[];
+    label?: string;
+    skeleton?: string;
+    duration_sec?: number;
+    fps?: number;
+    frame_id?: number;
+  };
+  evidence_image_path: string | null;
+  created_at: string;
+}
+
+export interface Incident {
+  id: number;
+  incident_type: string;
+  timestamp: string;
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+  camera_id: number;
+  camera_location?: string;
+  response_status: 'unacknowledged' | 'acknowledged' | 'in_progress' | 'resolved' | 'false_alarm';
+  acknowledged_by?: string;
+  acknowledged_at?: string;
+  detection?: Detection | null;
+}
+
+export interface Alert {
+  id: number;
+  incident_id: number;
+  notification_channel: 'SMS' | 'Email' | 'WhatsApp' | 'Push' | 'Webhook';
+  delivery_time: string;
+  status: 'queued' | 'sent' | 'delivered' | 'failed';
+}
+
+export interface AuditLog {
+  id: number;
+  user_id: number | null;
+  username?: string;
+  action: string;
+  details: string;
+  timestamp: string;
+}
+
+export interface DashboardSummary {
+  total_incidents: number;
+  unacknowledged_incidents: number;
+  active_alerts: number;
+  active_cameras_count: number;
+  total_cameras_count: number;
+  system_health_pct: number;
+  avg_response_time_minutes: number;
+  incidents_by_severity: {
+    CRITICAL: number;
+    HIGH: number;
+    MEDIUM: number;
+    LOW: number;
+  };
+  incidents_by_type: Record<string, number>;
+  recent_incidents: Incident[];
+}

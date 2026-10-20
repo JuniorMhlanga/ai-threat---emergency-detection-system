@@ -1,0 +1,64 @@
+version: '3.8'
+
+services:
+  # 1. PostgreSQL Database Service
+  postgres:
+    image: postgres:15-alpine
+    container_name: threat_detection_db
+    restart: always
+    environment:
+      POSTGRES_DB: threat_detection_db
+      POSTGRES_USER: threat_admin
+      POSTGRES_PASSWORD: threat_secure_password_123
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U threat_admin -d threat_detection_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 2. Node.js Express Backend & WebSocket Core
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: threat_detection_backend
+    restart: always
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgres://threat_admin:threat_secure_password_123@postgres:5432/threat_detection_db
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-""}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-""}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-""}
+      SMTP_HOST: ${SMTP_HOST:-"smtp.gmail.com"}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # 3. Python Computer Vision AI Inference Engine
+  ai_engine:
+    build:
+      context: ./ai_engine
+      dockerfile: Dockerfile.ai
+    container_name: threat_detection_ai_engine
+    restart: always
+    environment:
+      WEBHOOK_URL: http://backend:3000/api/detections/webhook
+      CONF_THRESHOLD_WEAPON: "0.80"
+      CONF_THRESHOLD_FALL: "0.80"
+      CAMERA_ID: "1"
+      WEAPON_MODEL_PATH: ${WEAPON_MODEL_PATH:-}
+    volumes:
+      - ./models:/models:ro
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
