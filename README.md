@@ -64,6 +64,25 @@ The application connects directly to PostgreSQL; **pgAdmin is a database adminis
 
 When PostgreSQL is configured, the server checks the connection at startup and prepares any missing tables before accepting requests. Camera, incident, dashboard, authentication, and audit-log reads/writes use PostgreSQL. If no database settings are supplied, the app explicitly runs in in-memory development mode; a configured but unavailable database prevents startup instead of silently switching modes. Do not run `schema.sql` against an existing database: it contains `DROP TABLE` statements. The Compose setup executes it only when initializing a fresh database volume.
 
+### SMS and WhatsApp alerts (Twilio)
+
+Detection events send SMS and WhatsApp alerts to the recipients configured for each channel. Copy the Twilio settings into your local `.env` file (or the deployment's secret/environment settings). The values below are format examples only: the credentials, sender numbers, recipient numbers, template SID, and URL are not real and must be replaced before sending:
+
+```dotenv
+TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+TWILIO_AUTH_TOKEN=replace_with_your_twilio_auth_token
+TWILIO_PHONE_NUMBER=+12025550100
+ALERT_SMS_RECIPIENTS=+12025550123,+12025550124
+TWILIO_WHATSAPP_FROM=whatsapp:+12025550100
+TWILIO_WHATSAPP_CONTENT_SID=HXxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+ALERT_WHATSAPP_RECIPIENTS=+12025550123
+TWILIO_STATUS_CALLBACK_URL=https://your-public-host.example/api/alerts/twilio/status
+```
+
+Use a Twilio SMS-capable sender for `TWILIO_PHONE_NUMBER` and a WhatsApp-enabled Twilio sender for `TWILIO_WHATSAPP_FROM`. Recipient numbers must be in E.164 format, and WhatsApp recipients must have opted in. WhatsApp alerts use an approved Twilio Content template with these variables: `{{1}}` incident type, `{{2}}` severity, `{{3}}` camera location, `{{4}}` incident timestamp, and `{{5}}` incident ID. Twilio credentials and phone numbers are not included in source control; the Compose backend receives these settings from the root `.env` file.
+
+`TWILIO_STATUS_CALLBACK_URL` is optional, but delivery updates require it to be a public HTTPS URL that Twilio can reach. For local development, expose the app through a secure tunnel and set the callback URL to that public address. Without a callback, the app records Twilio's initial message status but cannot track later delivery failures or confirmations. Failed or unconfigured sends are recorded as failed alerts with an error message; no message is sent until the required settings are configured. Both channels currently notify all configured recipients for each detection event.
+
 2. Processing Service
 ```bash
 # Navigate to the monitoring engine folder
@@ -98,7 +117,7 @@ The PostgreSQL schema in `schema.sql` supports the platform’s core operational
 - `cameras`: `(id, location, stream_url, status, created_at)`
 - `incidents`: `(id, incident_type, timestamp, severity, camera_id, response_status)`
 - `detections`: `(id, incident_id, model_name, confidence_score, metadata, evidence_image_path TEXT, created_at)`
-- `alerts`: `(id, incident_id, notification_channel, delivery_time, status)`
+- `alerts`: `(id, incident_id, notification_channel, delivery_time, status, provider_message_sid, error_message)`
 - `alert_recipients`: `(id, alert_id, user_id, status)`
 - `audit_logs`: `(id, user_id, action, details, timestamp)`
 

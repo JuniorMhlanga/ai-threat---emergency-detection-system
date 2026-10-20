@@ -78,8 +78,12 @@ CREATE TABLE alerts (
     incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
     notification_channel VARCHAR(50) NOT NULL CHECK (notification_channel IN ('SMS', 'Email', 'WhatsApp', 'Push', 'Webhook')),
     delivery_time TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    status VARCHAR(50) NOT NULL CHECK (status IN ('queued', 'sent', 'delivered', 'failed')) DEFAULT 'sent'
+    status VARCHAR(50) NOT NULL CHECK (status IN ('queued', 'sent', 'delivered', 'failed')) DEFAULT 'sent',
+    provider_message_sid VARCHAR(64),
+    error_message TEXT
 );
+CREATE UNIQUE INDEX alerts_provider_message_sid_idx
+    ON alerts(provider_message_sid) WHERE provider_message_sid IS NOT NULL;
 
 -- -----------------------------------------------------------------------------
 -- 7. Alert Recipients Table

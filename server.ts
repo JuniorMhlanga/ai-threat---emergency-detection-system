@@ -9,6 +9,7 @@ import { Pool } from "pg";
 import { WebSocketServer, WebSocket } from "ws";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
+import twilio from "twilio";
 import { canAccess, ROLE_PERMISSIONS } from "./auth.js";
 
 declare global {
@@ -25,6 +26,9 @@ const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET || "smart-cctv-dev-secret";
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "ai_engine_secret_key";
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
+const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
+const TWILIO_STATUS_CALLBACK_URL = process.env.TWILIO_STATUS_CALLBACK_URL;
 const MAX_REVIEW_UPLOAD_BYTES = 14 * 1024 * 1024;
 const MAX_WEBHOOK_EVIDENCE_BYTES = 20 * 1024 * 1024;
 const DB_HOST = process.env.DB_HOST || process.env.PGHOST;
@@ -138,6 +142,15 @@ interface Alert {
   notification_channel: "SMS" | "Email" | "WhatsApp" | "Push" | "Webhook";
   delivery_time: string;
   status: "queued" | "sent" | "delivered" | "failed";
+  provider_message_sid?: string;
+  error_message?: string;
+}
+
+type OutboundAlertChannel = "SMS" | "WhatsApp";
+
+interface OutboundAlert extends Alert {
+  notification_channel: OutboundAlertChannel;
+  recipient?: string;
 }
 
 interface AuditLog {
@@ -202,7 +215,9 @@ async function ensureDatabaseReady() {
         incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
         notification_channel VARCHAR(50) NOT NULL CHECK (notification_channel IN ('SMS', 'Email', 'WhatsApp', 'Push', 'Webhook')),
         delivery_time TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-        status VARCHAR(50) NOT NULL CHECK (status IN ('queued', 'sent', 'delivered', 'failed')) DEFAULT 'sent'
+        status VARCHAR(50) NOT NULL CHECK (status IN ('queued', 'sent', 'delivered', 'failed')) DEFAULT 'sent',
+        provider_message_sid VARCHAR(64),
+        error_message TEXT
       );
 
       CREATE TABLE IF NOT EXISTS alert_recipients (
@@ -225,6 +240,10 @@ async function ensureDatabaseReady() {
     ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_by VARCHAR(100);
     ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMP WITH TIME ZONE;
     ALTER TABLE detections ALTER COLUMN evidence_image_path TYPE TEXT;
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS provider_message_sid VARCHAR(64);
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS error_message TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS alerts_provider_message_sid_idx
+      ON alerts(provider_message_sid) WHERE provider_message_sid IS NOT NULL;
   `);
 
   const roleCount = await pool.query('SELECT COUNT(*)::int AS count FROM roles');
@@ -402,6 +421,130 @@ let alerts: Alert[] = [
   { id: 3, incident_id: 102, notification_channel: "WhatsApp", delivery_time: new Date(Date.now() - 1000 * 60 * 34).toISOString(), status: "delivered" },
   { id: 4, incident_id: 103, notification_channel: "SMS", delivery_time: new Date(Date.now() - 1000 * 60 * 119).toISOString(), status: "delivered" },
 ];
+
+function prepareOutboundAlerts(): OutboundAlert[] {
+  const hasCredentials = Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN);
+  const channels: Array<{
+    channel: OutboundAlertChannel;
+    recipients: string;
+    sender: string;
+    senderIsValid: (value: string) => boolean;
+  }> = [
+    {
+      channel: "SMS",
+      recipients: process.env.ALERT_SMS_RECIPIENTS || "",
+      sender: process.env.TWILIO_PHONE_NUMBER || "",
+      senderIsValid: value => /^\+[1-9]\d{7,14}$/.test(value),
+    },
+    {
+      channel: "WhatsApp",
+      recipients: process.env.ALERT_WHATSAPP_RECIPIENTS || "",
+      sender: process.env.TWILIO_WHATSAPP_FROM || "",
+      senderIsValid: value => /^whatsapp:\+[1-9]\d{7,14}$/.test(value),
+    },
+  ];
+
+  return channels.flatMap(({ channel, recipients, sender, senderIsValid }) => {
+    const configuredRecipients = recipients.split(",").map(value => value.trim()).filter(Boolean);
+    if (configuredRecipients.length === 0) {
+      return [{
+        id: 0,
+        incident_id: 0,
+        notification_channel: channel,
+        delivery_time: new Date().toISOString(),
+        status: "failed" as const,
+        error_message: `No ${channel} recipients configured`,
+      }];
+    }
+
+    return configuredRecipients.map(recipient => {
+      let error_message: string | undefined;
+      if (!/^\+[1-9]\d{7,14}$/.test(recipient)) {
+        error_message = "Recipient must be in E.164 format (for example, +14155550123)";
+      } else if (!hasCredentials) {
+        error_message = "Twilio account SID and auth token are not configured";
+      } else if (!sender || !senderIsValid(sender)) {
+        error_message = channel === "SMS"
+          ? "TWILIO_PHONE_NUMBER must be a valid E.164 sender number"
+          : "TWILIO_WHATSAPP_FROM must be whatsapp: followed by a valid E.164 sender number";
+      } else if (channel === "WhatsApp" && !process.env.TWILIO_WHATSAPP_CONTENT_SID) {
+        error_message = "TWILIO_WHATSAPP_CONTENT_SID must reference an approved WhatsApp alert template";
+      }
+
+      if (error_message) {
+        console.error(`[Alert Error] ${channel} alert is not configured: ${error_message}`);
+      }
+
+      return {
+        id: 0,
+        incident_id: 0,
+        notification_channel: channel,
+        delivery_time: new Date().toISOString(),
+        status: error_message ? "failed" as const : "queued" as const,
+        error_message,
+        ...(!error_message ? { recipient } : {}),
+      };
+    });
+  });
+}
+
+function mapTwilioStatus(status: string): Alert["status"] {
+  if (status === "queued" || status === "sending" || status === "accepted") return "queued";
+  if (status === "sent") return "sent";
+  if (status === "delivered" || status === "read") return "delivered";
+  return "failed";
+}
+
+function formatTwilioError(error: unknown): string {
+  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
+    const code = "code" in error && (typeof error.code === "string" || typeof error.code === "number")
+      ? ` (Twilio ${error.code})`
+      : "";
+    return `${error.message}${code}`;
+  }
+  return "Twilio could not send the message";
+}
+
+async function sendOutboundAlert(alert: OutboundAlert, incident: Incident, camera: Camera) {
+  if (alert.status !== "queued" || !alert.recipient) return;
+
+  try {
+    const client = twilio(TWILIO_ACCOUNT_SID!, TWILIO_AUTH_TOKEN!);
+    const statusCallback = TWILIO_STATUS_CALLBACK_URL
+      ? { statusCallback: TWILIO_STATUS_CALLBACK_URL }
+      : {};
+    const message = alert.notification_channel === "SMS"
+      ? await client.messages.create({
+          from: process.env.TWILIO_PHONE_NUMBER!,
+          to: alert.recipient,
+          body: `Security alert: ${incident.incident_type} (${incident.severity}) at ${camera.location}. Incident #${incident.id}. Review the security dashboard and follow response procedures.`,
+          ...statusCallback,
+        })
+      : await client.messages.create({
+          from: process.env.TWILIO_WHATSAPP_FROM!,
+          to: `whatsapp:${alert.recipient}`,
+          contentSid: process.env.TWILIO_WHATSAPP_CONTENT_SID!,
+          contentVariables: JSON.stringify({
+            "1": incident.incident_type,
+            "2": incident.severity,
+            "3": camera.location,
+            "4": incident.timestamp,
+            "5": String(incident.id),
+          }),
+          ...statusCallback,
+        });
+
+    alert.provider_message_sid = message.sid;
+    alert.status = mapTwilioStatus(message.status);
+    alert.delivery_time = new Date().toISOString();
+  } catch (error) {
+    alert.status = "failed";
+    alert.error_message = formatTwilioError(error);
+    console.error(`[Alert Error] ${alert.notification_channel} delivery failed: ${alert.error_message}`);
+  } finally {
+    delete alert.recipient;
+  }
+}
 
 let auditLogs: AuditLog[] = [
   { id: 1, user_id: 1, username: "admin", action: "SYSTEM_BOOT", details: "Security monitoring core initialised. Webhook listening on /api/detections/webhook", timestamp: new Date(Date.now() - 86400000 * 2).toISOString() },
@@ -859,7 +1002,9 @@ app.get("/api/incidents/:id/full-details", requireAuth, requirePermission('incid
               'id', a.id,
               'notification_channel', a.notification_channel,
               'status', a.status,
-              'delivery_time', a.delivery_time
+              'delivery_time', a.delivery_time,
+              'provider_message_sid', a.provider_message_sid,
+              'error_message', a.error_message
             )
           ) as alerts
         FROM incidents i
@@ -964,6 +1109,49 @@ app.patch("/api/incidents/:id/resolve", requireAuth, requirePermission('resolve'
 });
 
 // 4. Webhook Ingestion (From monitoring services or test simulator)
+app.post("/api/alerts/twilio/status", async (req, res) => {
+  if (!TWILIO_AUTH_TOKEN || !TWILIO_STATUS_CALLBACK_URL) {
+    return res.status(503).json({ error: "Twilio status callbacks are not configured" });
+  }
+
+  const signature = req.header("x-twilio-signature") || "";
+  if (!twilio.validateRequest(TWILIO_AUTH_TOKEN, signature, TWILIO_STATUS_CALLBACK_URL, req.body)) {
+    return res.status(403).json({ error: "Invalid Twilio callback signature" });
+  }
+
+  const messageSid = req.body.MessageSid || req.body.SmsSid;
+  const messageStatus = req.body.MessageStatus || req.body.SmsStatus;
+  if (typeof messageSid !== "string" || typeof messageStatus !== "string") {
+    return res.status(400).json({ error: "Missing Twilio message SID or status" });
+  }
+
+  const status = mapTwilioStatus(messageStatus);
+  const errorMessage = status === "failed" && req.body.ErrorCode
+    ? `Twilio delivery failed (${String(req.body.ErrorCode)})`
+    : null;
+
+  try {
+    if (pool) {
+      const result = await pool.query(
+        `UPDATE alerts SET status = $1, error_message = $2
+         WHERE provider_message_sid = $3 RETURNING id`,
+        [status, errorMessage, messageSid]
+      );
+      if (result.rowCount === 0) return res.status(404).json({ error: "Alert for Twilio message was not found" });
+    } else {
+      const alert = alerts.find(item => item.provider_message_sid === messageSid);
+      if (!alert) return res.status(404).json({ error: "Alert for Twilio message was not found" });
+      alert.status = status;
+      alert.error_message = errorMessage || undefined;
+    }
+
+    return res.status(204).end();
+  } catch (error) {
+    console.error("[Alert Error] Failed to save Twilio delivery status", error);
+    return res.status(500).json({ error: "Failed to update alert delivery status" });
+  }
+});
+
 app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
   try {
     const { camera_id, incident_type, severity, model_name, confidence_score, metadata, evidence_image } = req.body;
@@ -995,6 +1183,7 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
     // Determine severity
     const determinedSeverity = severity || (confidence_score > 0.88 ? "CRITICAL" : "HIGH");
     const now = new Date().toISOString();
+    const outboundAlerts = prepareOutboundAlerts();
 
     let newIncidentId: number;
     let detectionId: number;
@@ -1021,12 +1210,15 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
         );
         detectionId = detectionResult.rows[0].id;
 
-        // Insert alert records (SMS & Email)
-        await client.query(
-          `INSERT INTO alerts (incident_id, notification_channel, delivery_time, status)
-           VALUES ($1, $2, $3, $4), ($1, $5, $3, $6)`,
-          [newIncidentId, "SMS", now, "sent", "Email", "delivered"]
-        );
+        for (const alert of outboundAlerts) {
+          const alertResult = await client.query(
+            `INSERT INTO alerts (incident_id, notification_channel, delivery_time, status, error_message)
+             VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+            [newIncidentId, alert.notification_channel, now, alert.status, alert.error_message || null]
+          );
+          alert.id = alertResult.rows[0].id;
+          alert.incident_id = newIncidentId;
+        }
 
         await client.query("COMMIT");
         console.log(`[DB Write] Incident #${newIncidentId} persisted to PostgreSQL`);
@@ -1040,6 +1232,10 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
       // Fallback: in-memory only
       newIncidentId = 100 + incidents.length + 1;
       detectionId = detections.length + 1;
+      outboundAlerts.forEach((alert, index) => {
+        alert.id = alerts.length + index + 1;
+        alert.incident_id = newIncidentId;
+      });
     }
 
     // 2. Create Incident in Memory (for fast access)
@@ -1066,22 +1262,22 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
     };
     detections.unshift(newDetection);
 
-    // 4. Trigger Alert Entries in Memory (SMS & Email)
-    const newAlertSMS: Alert = {
-      id: alerts.length + 1,
-      incident_id: newIncidentId,
-      notification_channel: "SMS",
-      delivery_time: now,
-      status: "sent",
-    };
-    const newAlertEmail: Alert = {
-      id: alerts.length + 2,
-      incident_id: newIncidentId,
-      notification_channel: "Email",
-      delivery_time: now,
-      status: "delivered",
-    };
-    alerts.unshift(newAlertSMS, newAlertEmail);
+    // 4. Send configured alerts and persist their actual delivery state.
+    for (const alert of outboundAlerts) {
+      await sendOutboundAlert(alert, newIncident, cam);
+      if (pool) {
+        try {
+          await pool.query(
+            `UPDATE alerts SET status = $1, provider_message_sid = $2, error_message = $3
+             WHERE id = $4`,
+            [alert.status, alert.provider_message_sid || null, alert.error_message || null, alert.id]
+          );
+        } catch (error) {
+          console.error(`[Alert Error] Could not persist ${alert.notification_channel} delivery status for incident #${newIncidentId}`, error);
+        }
+      }
+    }
+    alerts.unshift(...outboundAlerts);
 
     // 5. Audit Log
     await addAuditLog(null, "SYSTEM_ENGINE", "DETECTION_TRIGGERED", `Camera #${cam.id} detected ${incident_type} (${(confidence_score * 100).toFixed(1)}% conf)`);
@@ -1090,12 +1286,22 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
     const payload = {
       incident: newIncident,
       detection: newDetection,
-      alerts: [newAlertSMS, newAlertEmail],
+      alerts: outboundAlerts,
     };
     broadcastWebSocketMessage("NEW_THREAT_DETECTION", payload);
 
     console.log(`[Threat Event] Ingested ${incident_type} for Camera #${cam.id} -> Incident #${newIncidentId}`);
-    res.status(201).json({ success: true, incident_id: newIncidentId, detection_id: detectionId });
+    res.status(201).json({
+      success: true,
+      incident_id: newIncidentId,
+      detection_id: detectionId,
+      alerts: outboundAlerts.map(({ id, notification_channel, status, error_message }) => ({
+        id,
+        notification_channel,
+        status,
+        error_message,
+      })),
+    });
   } catch (error: any) {
     console.error("[Webhook Error]", error);
     res.status(500).json({ error: "Detection processing failed", message: error.message || "Unable to process the incoming detection payload." });

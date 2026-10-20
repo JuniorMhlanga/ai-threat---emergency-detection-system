@@ -55,6 +55,8 @@ export interface Alert {
   notification_channel: 'SMS' | 'Email' | 'WhatsApp' | 'Push' | 'Webhook';
   delivery_time: string;
   status: 'queued' | 'sent' | 'delivered' | 'failed';
+  provider_message_sid?: string;
+  error_message?: string;
 }
 
 export interface AuditLog {

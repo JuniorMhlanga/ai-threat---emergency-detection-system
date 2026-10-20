@@ -59,11 +59,11 @@ export const MetricsOverview: React.FC<MetricsOverviewProps> = ({ summary, onFil
         </div>
         <div className="mt-3 flex items-baseline space-x-2">
           <span className="text-2xl font-bold text-slate-100">{summary.active_alerts}</span>
-          <span className="text-xs text-amber-400/90 font-medium">SMS / Email / Push</span>
+          <span className="text-xs text-amber-400/90 font-medium">SMS / WhatsApp</span>
         </div>
         <div className="mt-2 text-xs text-slate-500 flex items-center space-x-1">
           <Zap className="w-3.5 h-3.5 text-amber-400" />
-          <span>Automated Twilio/SMTP dispatch</span>
+          <span>Twilio delivery status</span>
         </div>
       </div>
 
