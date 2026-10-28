@@ -1,1 +1,28 @@
 @import "tailwindcss";
+
+@layer base {
+  button:not(:disabled) {
+    transition: transform 160ms ease, filter 160ms ease, box-shadow 160ms ease;
+  }
+
+  button:not(:disabled):hover {
+    filter: brightness(1.08);
+  }
+
+  button:focus-visible {
+    outline: 2px solid #60a5fa;
+    outline-offset: 3px;
+  }
+
+  @media (hover: hover) {
+    button:not(:disabled):hover {
+      transform: translateY(-1px);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    button:not(:disabled) {
+      transition: none;
+    }
+  }
+}

@@ -68,10 +68,12 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
 
           {/* Navigation Tabs */}
-          <nav className="hidden md:flex items-center space-x-0.5 flex-shrink-0">
+          <nav aria-label="Primary navigation" className="hidden md:flex items-center space-x-0.5 flex-shrink-0">
             {navItems.filter((item) => isVisible(item.tab)).map((item) => (
               <button
                 key={item.tab}
+                type="button"
+                aria-current={activeTab === item.tab ? 'page' : undefined}
                 onClick={() => setActiveTab(item.tab)}
                 className={`flex items-center space-x-1.5 px-3 py-2 rounded-lg text-xs md:text-sm font-medium transition-all h-10 whitespace-nowrap ${
                   activeTab === item.tab
@@ -132,6 +134,31 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
 
         </div>
+        <nav aria-label="Mobile navigation" className="flex md:hidden -mx-4 px-4 pb-3 gap-1 overflow-x-auto">
+          {navItems.filter((item) => isVisible(item.tab)).map((item) => (
+            <button
+              key={item.tab}
+              type="button"
+              aria-current={activeTab === item.tab ? 'page' : undefined}
+              onClick={() => setActiveTab(item.tab)}
+              className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
+                activeTab === item.tab
+                  ? item.tab === 'ai_lab'
+                    ? 'bg-purple-950/60 text-purple-300 border-purple-800/60'
+                    : 'bg-slate-800 text-blue-400 border-slate-700/80'
+                  : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
+              }`}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+              {item.tab === 'incidents' && unacknowledgedCount > 0 && (
+                <span className="px-1.5 py-0.5 text-[10px] font-bold bg-red-600 text-white rounded-full">
+                  {unacknowledgedCount}
+                </span>
+              )}
+            </button>
+          ))}
+        </nav>
       </div>
     </header>
   );
