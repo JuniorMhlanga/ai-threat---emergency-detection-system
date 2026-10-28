@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ai_engine"))
 from main import ThreatDetectionEngine
 
@@ -35,6 +37,35 @@ class WeaponDetectionTests(unittest.TestCase):
         engine.yolo_model = None
 
         self.assertEqual(engine.detect_weapons_yolo(object()), [])
+
+
+class PoseDetectionTests(unittest.TestCase):
+    def test_tasks_api_landmarks_can_trigger_fall_detection(self):
+        landmarks = [SimpleNamespace(x=0.5, y=0.5) for _ in range(33)]
+        landmarks[11] = SimpleNamespace(x=0.8, y=0.6)
+        landmarks[12] = SimpleNamespace(x=0.8, y=0.6)
+        landmarks[23] = SimpleNamespace(x=0.2, y=0.7)
+        landmarks[24] = SimpleNamespace(x=0.2, y=0.7)
+
+        class FakePoseModel:
+            def detect_for_video(self, image, timestamp_ms):
+                self.timestamp_ms = timestamp_ms
+                return SimpleNamespace(pose_landmarks=[landmarks])
+
+        engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
+        engine.pose_backend = "tasks"
+        engine.pose_model = FakePoseModel()
+        engine.pose_frame_timestamp_ms = 0
+        engine.mp = SimpleNamespace(
+            ImageFormat=SimpleNamespace(SRGB="srgb"),
+            Image=lambda image_format, data: SimpleNamespace(format=image_format, data=data),
+        )
+
+        detection = engine.detect_fall_posenet(np.zeros((100, 100, 3), dtype=np.uint8))
+
+        self.assertIsNotNone(detection)
+        self.assertEqual(detection["label"], "Fall/Collapse")
+        self.assertGreater(engine.pose_model.timestamp_ms, 0)
 
 
 if __name__ == "__main__":

@@ -121,24 +121,20 @@ The current local `.env` has a WhatsApp recipient list, but the Twilio account c
 Outbound email is **not implemented yet**. The `Email` channel in the database and sample alert data are not an email sender, and `SMTP_HOST` is currently only passed through Compose; application code does not use it. Email requires an email provider implementation (for example, Nodemailer with an SMTP relay), configuration for the SMTP host, port, TLS mode, username/password, sender address, and `ALERT_EMAIL_RECIPIENTS`, plus sending and recording email delivery results in the detection workflow. For Gmail, use an App Password with 2-Step Verification or an authorized Workspace SMTP relay, not your normal account password.
 
 2. Processing Service
-```bash
-# Navigate to the monitoring engine folder
-cd ai_engine
 
-# Install required dependencies
-pip install opencv-python numpy ultralytics mediapipe requests
+The MediaPipe Pose Landmarker Lite task file is included at `models/pose_landmarker_lite.task`, so fall-pose inference can initialize without downloading a model separately. The Python engine loads the root `.env` file. Install the AI dependencies and run the engine from the project root:
 
-# Configure WEAPON_MODEL_PATH to point to a weapon-trained Ultralytics model.
-# Without one, weapon detection is disabled; generic object models and image
-# shape heuristics are not used to raise weapon alerts.
-# Run the monitoring service against a camera source or local video source.
-python main.py --source 0 --webhook http://localhost:3000/api/detections/webhook --camera_id 1
+```powershell
+python -m pip install -r ai_engine/requirements.txt
+python ai_engine/main.py --webhook http://localhost:3000/api/detections/webhook
 ```
 
-For Docker Compose, place the weapon-trained model in the local `models` folder
-and set `WEAPON_MODEL_PATH=/models/<model-file>` in `.env`. The model must expose
-weapon class names such as `handgun`, `pistol`, `rifle`, `shotgun`, `knife`, or
-`firearm`; general classes such as `person` are never reported as weapons.
+Set `AI_SOURCE` and `CAMERA_ID` in `.env`. For a network camera, set `AI_SOURCE` to its RTSP URL; for a local Python run, it can be a camera index or local video path. In Docker Compose, use a reachable RTSP URL; a camera index such as `0` refers to a camera inside the container, not the Windows host. `CAMERA_ID` must match an existing camera record in the database. You can override `AI_SOURCE` with `--source`.
+
+Weapon detection requires separate weapon-trained Ultralytics weights. The bundled `ai_engine/yolov8n.pt` is a general COCO model, not firearm-trained weights, and cannot detect guns. Obtain a model you are licensed and authorized to use, put it in `models` (for example `models/weapon.pt`), and set `WEAPON_MODEL_PATH=/models/weapon.pt` in `.env`. The model must have weapon class labels supported by the engine: `firearm`, `gun`, `handgun`, `knife`, `pistol`, `rifle`, `shotgun`, or `weapon`. Without those weights, weapon alerts remain disabled; the engine does not infer a firearm from generic object detections.
+
+The same model path works for local Python and Compose: local runs resolve `/models/<file>` to the project `models` folder, while Compose mounts that folder at `/models`. The Compose AI service reads `AI_SOURCE` from `.env` and loads the included pose model from the mounted folder. Fall detection is a posture heuristic built on pose landmarks; validate and tune it for the actual camera angle and environment before relying on alerts.
+
 Detection evidence is stored in PostgreSQL as text data, with a 20 MB maximum
 per webhook event. For high-volume production use, move image bytes to dedicated
 file or object storage and retain only the reference in PostgreSQL.

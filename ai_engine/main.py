@@ -20,9 +20,13 @@ import logging
 import argparse
 import re
 import threading
+from pathlib import Path
 from datetime import datetime
 import urllib.request
 import urllib.error
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 try:
     import cv2
@@ -43,6 +47,22 @@ WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "ai_engine_secret_key")
 CONF_THRESHOLD_WEAPON = float(os.getenv("CONF_THRESHOLD_WEAPON", "0.80"))
 CONF_THRESHOLD_FALL = float(os.getenv("CONF_THRESHOLD_FALL", "0.80"))
 CAMERA_ID = int(os.getenv("CAMERA_ID", "1"))
+DEFAULT_SOURCE = os.getenv("AI_SOURCE", "0")
+POSE_MODEL_PATH = os.getenv("POSE_MODEL_PATH", "/models/pose_landmarker_lite.task")
+
+
+def resolve_model_path(model_path):
+    """Resolve Docker model mounts to the equivalent workspace model directory."""
+    normalized_path = os.fspath(model_path).replace("\\", "/")
+    candidate = Path(model_path).expanduser()
+    if candidate.is_file():
+        return str(candidate)
+    if normalized_path.startswith("/models/"):
+        workspace_candidate = Path(__file__).resolve().parent.parent / "models" / Path(normalized_path).name
+        if workspace_candidate.is_file():
+            return str(workspace_candidate)
+    return str(candidate)
+
 
 class ThreatDetectionEngine:
     def __init__(self, stream_source=0, webhook_url=DEFAULT_WEBHOOK_URL, camera_id=1):
@@ -53,6 +73,9 @@ class ThreatDetectionEngine:
         self.yolo_model = None
         self.weapon_model_name = "WeaponDetector"
         self.pose_model = None
+        self.pose_backend = None
+        self.pose_frame_timestamp_ms = 0
+        self.mp = None
         self.last_detection_time = {}  # Cooldown to prevent spamming webhooks for same event
         self.cooldown_seconds = 8.0
 
@@ -66,9 +89,15 @@ class ThreatDetectionEngine:
         if model_path:
             try:
                 from ultralytics import YOLO
-                self.yolo_model = YOLO(model_path)
-                self.weapon_model_name = os.path.basename(model_path)
+                resolved_model_path = resolve_model_path(model_path)
+                self.yolo_model = YOLO(resolved_model_path)
+                self.weapon_model_name = os.path.basename(resolved_model_path)
                 logging.info(f"Loaded configured weapon model from: {model_path}")
+                names = self.yolo_model.names
+                labels = set(names.values() if isinstance(names, dict) else names)
+                supported_labels = {"firearm", "gun", "handgun", "knife", "pistol", "rifle", "shotgun", "weapon"}
+                if not any(set(re.findall(r"[a-z]+", label.lower())) & supported_labels for label in labels):
+                    logging.warning("The configured model has no supported weapon labels; weapon alerts are disabled for its classes.")
             except Exception as e:
                 logging.error(f"Weapon detection is disabled because model {model_path!r} could not be loaded: {e}")
         else:
@@ -77,18 +106,37 @@ class ThreatDetectionEngine:
                 "generic object models and image heuristics are not used for weapon alerts."
             )
 
-        # Try loading MediaPipe Pose
+        # Prefer MediaPipe Tasks, which is the supported API in current releases.
         try:
             import mediapipe as mp
-            self.mp_pose = mp.solutions.pose
-            self.pose_model = self.mp_pose.Pose(
-                static_image_mode=False,
-                model_complexity=1,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.5
-            )
-            self.mp_drawing = mp.solutions.drawing_utils
-            logging.info("Loaded MediaPipe PoseNet model successfully.")
+            self.mp = mp
+            pose_model_path = resolve_model_path(POSE_MODEL_PATH)
+            if hasattr(mp, "tasks") and Path(pose_model_path).is_file():
+                options = mp.tasks.vision.PoseLandmarkerOptions(
+                    base_options=mp.tasks.BaseOptions(model_asset_path=pose_model_path),
+                    running_mode=mp.tasks.vision.RunningMode.VIDEO,
+                    num_poses=3,
+                    min_pose_detection_confidence=0.5,
+                    min_tracking_confidence=0.5,
+                )
+                self.pose_model = mp.tasks.vision.PoseLandmarker.create_from_options(options)
+                self.pose_backend = "tasks"
+                logging.info(f"Loaded MediaPipe Pose Landmarker from: {pose_model_path}")
+            elif hasattr(mp, "solutions"):
+                self.mp_pose = mp.solutions.pose
+                self.pose_model = self.mp_pose.Pose(
+                    static_image_mode=False,
+                    model_complexity=1,
+                    min_detection_confidence=0.5,
+                    min_tracking_confidence=0.5
+                )
+                self.pose_backend = "solutions"
+                logging.info("Loaded legacy MediaPipe Pose model successfully.")
+            else:
+                logging.warning(
+                    "Fall detection is disabled. Set POSE_MODEL_PATH to a MediaPipe Pose Landmarker .task model; "
+                    f"the configured model was not found at {pose_model_path!r}."
+                )
         except Exception as e:
             logging.warning(f"Fall detection is disabled because the MediaPipe pose model could not be loaded: {e}")
 
@@ -126,9 +174,20 @@ class ThreatDetectionEngine:
         h, w, _ = frame.shape
         if self.pose_model:
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = self.pose_model.process(rgb_frame)
-            if results.pose_landmarks:
-                landmarks = results.pose_landmarks.landmark
+            if self.pose_backend == "tasks":
+                image = self.mp.Image(image_format=self.mp.ImageFormat.SRGB, data=rgb_frame)
+                self.pose_frame_timestamp_ms = max(
+                    int(time.monotonic() * 1000),
+                    self.pose_frame_timestamp_ms + 1,
+                )
+                results = self.pose_model.detect_for_video(image, self.pose_frame_timestamp_ms)
+                pose_landmarks = results.pose_landmarks[0] if results.pose_landmarks else None
+                landmarks = pose_landmarks
+            else:
+                results = self.pose_model.process(rgb_frame)
+                landmarks = results.pose_landmarks.landmark if results.pose_landmarks else None
+
+            if landmarks:
                 # Keypoints: 11 = Left Shoulder, 12 = Right Shoulder, 23 = Left Hip, 24 = Right Hip
                 ls, rs = landmarks[11], landmarks[12]
                 lh, rh = landmarks[23], landmarks[24]
@@ -296,9 +355,9 @@ class ThreatDetectionEngine:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AI Threat & Emergency Detection Inference Engine")
-    parser.add_argument("--source", default="0", help="RTSP stream URL (rtsp://...) or local video file path or camera index")
+    parser.add_argument("--source", default=DEFAULT_SOURCE, help="RTSP stream URL (rtsp://...) or local video file path or camera index")
     parser.add_argument("--webhook", default=DEFAULT_WEBHOOK_URL, help="Express Backend Webhook Endpoint")
-    parser.add_argument("--camera_id", type=int, default=1, help="Camera ID in Postgres database")
+    parser.add_argument("--camera_id", type=int, default=CAMERA_ID, help="Camera ID in Postgres database")
     args = parser.parse_args()
 
     # Convert numeric camera index if int
