@@ -64,7 +64,7 @@ services:
       CONF_THRESHOLD_FALL: "0.80"
       CAMERA_ID: ${CAMERA_ID:-1}
       POSE_MODEL_PATH: /models/pose_landmarker_lite.task
-      WEAPON_MODEL_PATH: ${WEAPON_MODEL_PATH:-}
+      WEAPON_MODEL_PATH: ${WEAPON_MODEL_PATH:-/models/model.pt}
     volumes:
       - ./models:/models:ro
     depends_on:

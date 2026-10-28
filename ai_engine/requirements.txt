@@ -1,6 +1,7 @@
-opencv-python-headless
+opencv-python
 numpy
 ultralytics
+yolov5==7.0.14
 mediapipe>=0.10.14
 requests
 python-dotenv

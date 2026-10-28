@@ -52,7 +52,10 @@ Option 2: Local Manual Setup
 
 1. Application & Interface
 ```powershell
-# Install project dependencies
+# Run only if Node.js 20 is not installed; reopen PowerShell afterwards.
+winget install --id OpenJS.NodeJS.20 --exact
+
+# Install the JavaScript dependencies from the project root.
 npm install
 
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
@@ -122,16 +125,31 @@ Outbound email is **not implemented yet**. The `Email` channel in the database a
 
 2. Processing Service
 
-The MediaPipe Pose Landmarker Lite task file is included at `models/pose_landmarker_lite.task`, so fall-pose inference can initialize without downloading a model separately. The Python engine loads the root `.env` file. Install the AI dependencies and run the engine from the project root:
+The AI Docker image uses Python 3.10. This version is required for the pinned YOLOv5 7.0.14 compatibility package used to load `models/model.pt`. The MediaPipe Pose Landmarker Lite task file is included at `models/pose_landmarker_lite.task`. The Python engine loads the root `.env` file.
+
+On Windows, install Python 3.10 if needed, then create an isolated environment and install the pinned legacy YOLOv5 integration and AI dependencies:
 
 ```powershell
-python -m pip install -r ai_engine/requirements.txt
-python ai_engine/main.py --webhook http://localhost:3000/api/detections/webhook
+# Run only if Python 3.10 is not installed; reopen PowerShell afterwards.
+winget install --id Python.Python.3.10 --exact
+
+# From the project root, use Python 3.10 explicitly.
+py -3.10 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r ai_engine\requirements.txt
+```
+
+Start the backend in one PowerShell window using `npm run dev`. In a second window, from the project root, start the AI engine:
+
+```powershell
+.\.venv\Scripts\python.exe ai_engine\main.py --webhook http://localhost:3000/api/detections/webhook
 ```
 
 Set `AI_SOURCE` and `CAMERA_ID` in `.env`. For a network camera, set `AI_SOURCE` to its RTSP URL; for a local Python run, it can be a camera index or local video path. In Docker Compose, use a reachable RTSP URL; a camera index such as `0` refers to a camera inside the container, not the Windows host. `CAMERA_ID` must match an existing camera record in the database. You can override `AI_SOURCE` with `--source`.
 
-Weapon detection requires separate weapon-trained Ultralytics weights. The bundled `ai_engine/yolov8n.pt` is a general COCO model, not firearm-trained weights, and cannot detect guns. Obtain a model you are licensed and authorized to use, put it in `models` (for example `models/weapon.pt`), and set `WEAPON_MODEL_PATH=/models/weapon.pt` in `.env`. The model must have weapon class labels supported by the engine: `firearm`, `gun`, `handgun`, `knife`, `pistol`, `rifle`, `shotgun`, or `weapon`. Without those weights, weapon alerts remain disabled; the engine does not infer a firearm from generic object detections.
+The supplied `models/model.pt` checkpoint contains the weapon classes `pistol`, `rifle`, and `shotgun`. It is a legacy YOLOv5 checkpoint, so the engine now includes a YOLOv5 7.0.14 compatibility loader as a fallback to the current Ultralytics loader. Set `WEAPON_MODEL_PATH=/models/model.pt` in `.env` (this is the Compose default); local Python resolves that mounted-style path to the project's `models` directory. The model must be from a trusted source because PyTorch `.pt` checkpoints can contain executable Python objects. Legacy YOLOv5 support is intended for Python 3.10, matching the AI Docker image.
+
+The bundled `ai_engine/yolov8n.pt` is a separate general COCO model, not weapon-trained weights. The detector only emits alerts for labels `firearm`, `gun`, `handgun`, `knife`, `pistol`, `rifle`, `shotgun`, or `weapon`; generic object classes are not treated as weapon detections. If loading fails, check the startup log for the Ultralytics and YOLOv5 loader errors.
 
 The same model path works for local Python and Compose: local runs resolve `/models/<file>` to the project `models` folder, while Compose mounts that folder at `/models`. The Compose AI service reads `AI_SOURCE` from `.env` and loads the included pose model from the mounted folder. Fall detection is a posture heuristic built on pose landmarks; validate and tune it for the actual camera angle and environment before relying on alerts.
 

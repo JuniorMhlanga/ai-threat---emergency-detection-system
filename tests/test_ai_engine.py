@@ -23,6 +23,13 @@ class MockWeaponModel:
         return [SimpleNamespace(boxes=[MockBox(0.99, 0), MockBox(0.95, 1)])]
 
 
+class MockLegacyWeaponModel:
+    names = {0: "pistol"}
+
+    def __call__(self, frame, size):
+        return SimpleNamespace(pred=[np.array([[10, 20, 30, 40, 0.95, 0]], dtype=float)])
+
+
 class WeaponDetectionTests(unittest.TestCase):
     def test_person_class_is_not_reported_as_a_weapon(self):
         engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
@@ -31,6 +38,19 @@ class WeaponDetectionTests(unittest.TestCase):
         detections = engine.detect_weapons_yolo(SimpleNamespace(shape=(480, 640, 3)))
 
         self.assertEqual([detection["label"] for detection in detections], ["Handgun"])
+
+    def test_legacy_yolov5_results_are_normalized(self):
+        engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
+        engine.yolo_model = MockLegacyWeaponModel()
+        engine.yolo_backend = "yolov5"
+
+        detections = engine.detect_weapons_yolo(SimpleNamespace(shape=(480, 640, 3)))
+
+        self.assertEqual(detections, [{
+            "label": "Pistol",
+            "conf": 0.95,
+            "bbox": [10, 20, 30, 40],
+        }])
 
     def test_weapon_detection_is_disabled_without_a_configured_model(self):
         engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)

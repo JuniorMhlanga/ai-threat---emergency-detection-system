@@ -16,6 +16,7 @@ import sys
 import time
 import json
 import base64
+import inspect
 import logging
 import argparse
 import re
@@ -71,6 +72,7 @@ class ThreatDetectionEngine:
         self.camera_id = camera_id
         self.is_running = False
         self.yolo_model = None
+        self.yolo_backend = None
         self.weapon_model_name = "WeaponDetector"
         self.pose_model = None
         self.pose_backend = None
@@ -87,19 +89,48 @@ class ThreatDetectionEngine:
         
         model_path = os.getenv("WEAPON_MODEL_PATH") or os.getenv("YOLO_MODEL_PATH")
         if model_path:
+            resolved_model_path = resolve_model_path(model_path)
             try:
                 from ultralytics import YOLO
-                resolved_model_path = resolve_model_path(model_path)
                 self.yolo_model = YOLO(resolved_model_path)
+                self.yolo_backend = "ultralytics"
                 self.weapon_model_name = os.path.basename(resolved_model_path)
                 logging.info(f"Loaded configured weapon model from: {model_path}")
+            except Exception as ultralytics_error:
+                try:
+                    import yolov5
+                    import torch
+
+                    legacy_package_path = str(Path(yolov5.__file__).resolve().parent)
+                    if legacy_package_path not in sys.path:
+                        sys.path.insert(0, legacy_package_path)
+                    original_torch_load = torch.load
+                    if "weights_only" in inspect.signature(torch.load).parameters:
+                        def load_trusted_legacy_checkpoint(*args, **kwargs):
+                            kwargs["weights_only"] = False
+                            return original_torch_load(*args, **kwargs)
+
+                        torch.load = load_trusted_legacy_checkpoint
+                    try:
+                        self.yolo_model = yolov5.load(resolved_model_path, device="cpu", verbose=False)
+                    finally:
+                        torch.load = original_torch_load
+                    self.yolo_backend = "yolov5"
+                    self.weapon_model_name = os.path.basename(resolved_model_path)
+                    logging.info(f"Loaded legacy YOLOv5 weapon model from: {model_path}")
+                except Exception as legacy_error:
+                    logging.error(
+                        f"Weapon detection is disabled because {model_path!r} could not be loaded "
+                        f"by Ultralytics ({ultralytics_error}) or YOLOv5 ({legacy_error}). "
+                        "Only load model files from trusted sources."
+                    )
+
+            if self.yolo_model:
                 names = self.yolo_model.names
                 labels = set(names.values() if isinstance(names, dict) else names)
                 supported_labels = {"firearm", "gun", "handgun", "knife", "pistol", "rifle", "shotgun", "weapon"}
                 if not any(set(re.findall(r"[a-z]+", label.lower())) & supported_labels for label in labels):
                     logging.warning("The configured model has no supported weapon labels; weapon alerts are disabled for its classes.")
-            except Exception as e:
-                logging.error(f"Weapon detection is disabled because model {model_path!r} could not be loaded: {e}")
         else:
             logging.warning(
                 "Weapon detection is disabled. Set WEAPON_MODEL_PATH to a weapon-trained model; "
@@ -149,19 +180,30 @@ class ThreatDetectionEngine:
             return []
 
         detections = []
-        results = self.yolo_model(frame, verbose=False)[0]
+        if getattr(self, "yolo_backend", "ultralytics") == "yolov5":
+            predictions = self.yolo_model(frame, size=640).pred[0]
+            predictions = predictions.tolist()
+            boxes = [
+                (int(row[5]), float(row[4]), list(map(int, row[:4])))
+                for row in predictions
+            ]
+        else:
+            results = self.yolo_model(frame, verbose=False)[0]
+            boxes = [
+                (int(box.cls[0]), float(box.conf[0]), list(map(int, box.xyxy[0])))
+                for box in results.boxes
+            ]
+
         weapon_classes = {"firearm", "gun", "handgun", "knife", "pistol", "rifle", "shotgun", "weapon"}
-        for box in results.boxes:
-            conf = float(box.conf[0])
-            cls_id = int(box.cls[0])
-            label = self.yolo_model.names.get(cls_id, f"Class {cls_id}")
+        for cls_id, conf, bbox in boxes:
+            names = self.yolo_model.names
+            label = names.get(cls_id, f"Class {cls_id}") if isinstance(names, dict) else names[cls_id]
             label_words = set(re.findall(r"[a-z]+", label.lower()))
             if conf >= CONF_THRESHOLD_WEAPON and weapon_classes.intersection(label_words):
-                x1, y1, x2, y2 = map(int, box.xyxy[0])
                 detections.append({
                     "label": label.title(),
                     "conf": round(conf, 3),
-                    "bbox": [x1, y1, x2, y2]
+                    "bbox": bbox
                 })
         return detections
 
