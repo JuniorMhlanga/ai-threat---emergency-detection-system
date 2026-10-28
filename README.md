@@ -31,8 +31,10 @@ Option 1: Containerised Deployment
 
 Ensure Docker and Docker Compose are installed, then run:
 
-```bash
-docker-compose up --build
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+# Set POSTGRES_PASSWORD to a strong local password in .env.
+docker compose up --build
 ```
 
 This starts:
@@ -42,16 +44,19 @@ This starts:
 
 Access the platform at: `http://localhost:3000`
 
+Compose runs its own PostgreSQL container. The backend uses `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD` for that database; it does not use the local-process `DB_*` settings. If using the PostgreSQL server already configured in pgAdmin, use the local setup below instead.
+
 ---
 
 Option 2: Local Manual Setup
 
 1. Application & Interface
-```bash
+```powershell
 # Install project dependencies
 npm install
 
-# Add your PostgreSQL settings to .env before starting the app.
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+# Keep DB_* set to the verified local database; this command does not overwrite .env.
 # Use DATABASE_URL, or set DB_HOST, DB_PORT, DB_NAME, DB_USER, and DB_PASSWORD.
 # Example for the included Docker database:
 # DATABASE_URL=postgresql://threat_admin:threat_secure_password_123@localhost:5432/threat_detection_db
@@ -60,9 +65,28 @@ npm install
 npm run dev
 ```
 
-The application connects directly to PostgreSQL; **pgAdmin is a database administration client, not the database server**. In pgAdmin, use the same host, port, database, and login details that you configure for the app. For the included Compose database, the local pgAdmin connection is `localhost:5432`, database `threat_detection_db`, user `threat_admin`. The example Compose credentials are for local development only.
+The application connects directly to PostgreSQL; **pgAdmin is a database administration client, not the database server**. In pgAdmin running on your computer, register a server using host `localhost`, port `5432`, and the database, username, and password in `.env`. If pgAdmin runs in Docker on the same Compose network, use host `postgres` instead of `localhost`. The backend connects to the Compose database using the `postgres` service name and the same `POSTGRES_*` credentials.
 
-When PostgreSQL is configured, the server checks the connection at startup and prepares any missing tables before accepting requests. Camera, incident, dashboard, authentication, and audit-log reads/writes use PostgreSQL. If no database settings are supplied, the app explicitly runs in in-memory development mode; a configured but unavailable database prevents startup instead of silently switching modes. Do not run `schema.sql` against an existing database: it contains `DROP TABLE` statements. The Compose setup executes it only when initializing a fresh database volume.
+For an externally managed PostgreSQL server, the configured app user must be able to connect to the database, create/use objects in the `public` schema, and read and write the application tables. It also needs ownership or equivalent `ALTER TABLE` privileges because the server applies additive schema updates at startup.
+
+#### Database connection verified
+
+The local `.env` connection was tested on 2026-10-28 against `threat_detection_db` as `threat_admin`. The expected application tables were present; a database read, a transactional insert/read, and the schema-alteration permission used by startup migrations all succeeded. The test insert was rolled back. No credentials are recorded here. This confirms the direct/local database configuration at test time; it does not test the separate PostgreSQL container used by Docker Compose.
+
+When PostgreSQL is configured, the server checks the connection at startup and prepares any missing tables before accepting requests. Camera, incident, dashboard, authentication, and audit-log reads/writes use PostgreSQL. If no database settings are supplied, the app explicitly runs in in-memory development mode; a configured but unavailable database prevents startup instead of silently switching modes. Do not run `schema.sql` against an existing database: it contains `DROP TABLE` statements. The Compose setup executes it only when initializing a fresh database volume. Changing `POSTGRES_PASSWORD` does not change the password stored in an already-initialized PostgreSQL volume; update the database user's password there as well or use a fresh development volume.
+
+### Recommended next steps
+
+For the currently verified pgAdmin-managed database:
+
+1. Run `npm install` once if dependencies are not installed.
+2. From the project root, run `npm run dev` and open `http://localhost:3000`.
+3. Sign in with an account already provisioned in the database. For a newly initialized database, use one of the accounts listed on the login screen.
+4. Configure real camera stream URLs before relying on live monitoring; the sample camera records use `laptop://default` placeholders.
+5. To use automated detection, run the AI engine with a real camera/video source and a compatible model. Weapon detection remains disabled until a weapon-trained model is configured.
+6. Configure valid Gemini or Twilio credentials only if you intend to use AI review or SMS/WhatsApp notifications; placeholder values do not enable those integrations.
+
+Use `docker compose up --build` only when you want the complete containerized stack and its separate Compose PostgreSQL database. Set a real `POSTGRES_PASSWORD` in `.env` first. The external database credentials (`DB_*`) and Compose database credentials (`POSTGRES_*`) are independent.
 
 ### SMS and WhatsApp alerts (Twilio)
 

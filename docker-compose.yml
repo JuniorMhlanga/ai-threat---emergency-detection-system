@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   # 1. PostgreSQL Database Service
   postgres:
@@ -7,16 +5,16 @@ services:
     container_name: threat_detection_db
     restart: always
     environment:
-      POSTGRES_DB: threat_detection_db
-      POSTGRES_USER: threat_admin
-      POSTGRES_PASSWORD: threat_secure_password_123
+      POSTGRES_DB: ${POSTGRES_DB:-threat_detection_db}
+      POSTGRES_USER: ${POSTGRES_USER:-threat_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U threat_admin -d threat_detection_db"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -33,7 +31,11 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      DATABASE_URL: postgres://threat_admin:threat_secure_password_123@postgres:5432/threat_detection_db
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB:-threat_detection_db}
+      DB_USER: ${POSTGRES_USER:-threat_admin}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-""}
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
       TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
