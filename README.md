@@ -107,6 +107,19 @@ Use a Twilio SMS-capable sender for `TWILIO_PHONE_NUMBER` and a WhatsApp-enabled
 
 `TWILIO_STATUS_CALLBACK_URL` is optional, but delivery updates require it to be a public HTTPS URL that Twilio can reach. For local development, expose the app through a secure tunnel and set the callback URL to that public address. Without a callback, the app records Twilio's initial message status but cannot track later delivery failures or confirmations. Failed or unconfigured sends are recorded as failed alerts with an error message; no message is sent until the required settings are configured. Both channels currently notify all configured recipients for each detection event.
 
+#### Configure WhatsApp delivery
+
+1. In Twilio, activate a WhatsApp sender. For a test, use the Twilio WhatsApp Sandbox and have each test recipient join it; for real use, configure an approved WhatsApp sender and approved message template.
+2. Set `TWILIO_ACCOUNT_SID` and `TWILIO_AUTH_TOKEN` from your Twilio account, `TWILIO_WHATSAPP_FROM` to the sender in `whatsapp:+<country-code-and-number>` format, and `TWILIO_WHATSAPP_CONTENT_SID` to the approved Content template SID.
+3. Set `ALERT_WHATSAPP_RECIPIENTS` to one or more opted-in recipient numbers in E.164 format, separated by commas. Keep these values in the ignored local `.env`; do not commit or paste credentials into chat.
+4. Restart the backend after editing `.env`. To trigger a test, submit a detection through the AI simulation or detection webhook. The dashboard's manual “Dispatch Alert” action does not send WhatsApp messages.
+
+The current local `.env` has a WhatsApp recipient list, but the Twilio account credentials, WhatsApp sender, and Content template SID are still unset or example values. Replace those with active Twilio values before testing. If using the Sandbox, use the sender and recipient-join instructions shown in your Twilio Console.
+
+#### Email notification status
+
+Outbound email is **not implemented yet**. The `Email` channel in the database and sample alert data are not an email sender, and `SMTP_HOST` is currently only passed through Compose; application code does not use it. Email requires an email provider implementation (for example, Nodemailer with an SMTP relay), configuration for the SMTP host, port, TLS mode, username/password, sender address, and `ALERT_EMAIL_RECIPIENTS`, plus sending and recording email delivery results in the detection workflow. For Gmail, use an App Password with 2-Step Verification or an authorized Workspace SMTP relay, not your normal account password.
+
 2. Processing Service
 ```bash
 # Navigate to the monitoring engine folder
