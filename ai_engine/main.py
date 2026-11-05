@@ -5,7 +5,7 @@ AI Inference Engine for Real-Time Threat & Emergency Detection
 =============================================================================
 This module processes video feeds (RTSP stream or local MP4 files) frame-by-frame.
 It runs:
-  1. A configured weapon-trained model for weapon detection, when supplied.
+  1. The configured or bundled weapon model for weapon detection.
   2. PoseNet / MediaPipe pose analysis for Fall & Collapse detection.
   3. Webhook notifier sending detection payloads to Express backend.
 =============================================================================
@@ -50,6 +50,27 @@ CONF_THRESHOLD_FALL = float(os.getenv("CONF_THRESHOLD_FALL", "0.80"))
 CAMERA_ID = int(os.getenv("CAMERA_ID", "1"))
 DEFAULT_SOURCE = os.getenv("AI_SOURCE", "0")
 POSE_MODEL_PATH = os.getenv("POSE_MODEL_PATH", "/models/pose_landmarker_lite.task")
+DEFAULT_WEAPON_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "model.pt"
+WEAPON_CLASS_NAMES = {"firearm", "gun", "handgun", "knife", "pistol", "rifle", "shotgun", "weapon"}
+
+
+def configured_weapon_model_path():
+    """Prefer explicit model configuration, then use the bundled weapon checkpoint."""
+    configured_path = os.getenv("WEAPON_MODEL_PATH") or os.getenv("YOLO_MODEL_PATH")
+    if configured_path:
+        return configured_path
+    return str(DEFAULT_WEAPON_MODEL_PATH) if DEFAULT_WEAPON_MODEL_PATH.is_file() else None
+
+
+def supported_weapon_labels(names):
+    """Return model labels that the engine is configured to report as weapons."""
+    labels = names.values() if isinstance(names, dict) else names
+    return sorted({
+        label
+        for label in labels
+        if isinstance(label, str)
+        and WEAPON_CLASS_NAMES.intersection(re.findall(r"[a-z]+", label.lower()))
+    })
 
 
 def resolve_model_path(model_path):
@@ -57,11 +78,15 @@ def resolve_model_path(model_path):
     normalized_path = os.fspath(model_path).replace("\\", "/")
     candidate = Path(model_path).expanduser()
     if candidate.is_file():
-        return str(candidate)
+        return str(candidate.resolve())
     if normalized_path.startswith("/models/"):
         workspace_candidate = Path(__file__).resolve().parent.parent / "models" / Path(normalized_path).name
         if workspace_candidate.is_file():
-            return str(workspace_candidate)
+            return str(workspace_candidate.resolve())
+    if not candidate.is_absolute():
+        workspace_candidate = Path(__file__).resolve().parent.parent / candidate
+        if workspace_candidate.is_file():
+            return str(workspace_candidate.resolve())
     return str(candidate)
 
 
@@ -87,54 +112,67 @@ class ThreatDetectionEngine:
         """Load configured weapon and pose models without inventing weapon detections."""
         logging.info("Initializing Computer Vision AI Models...")
         
-        model_path = os.getenv("WEAPON_MODEL_PATH") or os.getenv("YOLO_MODEL_PATH")
+        model_path = configured_weapon_model_path()
         if model_path:
             resolved_model_path = resolve_model_path(model_path)
-            try:
-                from ultralytics import YOLO
-                self.yolo_model = YOLO(resolved_model_path)
-                self.yolo_backend = "ultralytics"
-                self.weapon_model_name = os.path.basename(resolved_model_path)
-                logging.info(f"Loaded configured weapon model from: {model_path}")
-            except Exception as ultralytics_error:
+            if not Path(resolved_model_path).is_file():
+                logging.error("Weapon model file does not exist: %s", resolved_model_path)
+            else:
                 try:
-                    import yolov5
-                    import torch
-
-                    legacy_package_path = str(Path(yolov5.__file__).resolve().parent)
-                    if legacy_package_path not in sys.path:
-                        sys.path.insert(0, legacy_package_path)
-                    original_torch_load = torch.load
-                    if "weights_only" in inspect.signature(torch.load).parameters:
-                        def load_trusted_legacy_checkpoint(*args, **kwargs):
-                            kwargs["weights_only"] = False
-                            return original_torch_load(*args, **kwargs)
-
-                        torch.load = load_trusted_legacy_checkpoint
-                    try:
-                        self.yolo_model = yolov5.load(resolved_model_path, device="cpu", verbose=False)
-                    finally:
-                        torch.load = original_torch_load
-                    self.yolo_backend = "yolov5"
+                    from ultralytics import YOLO
+                    self.yolo_model = YOLO(resolved_model_path)
+                    self.yolo_backend = "ultralytics"
                     self.weapon_model_name = os.path.basename(resolved_model_path)
-                    logging.info(f"Loaded legacy YOLOv5 weapon model from: {model_path}")
-                except Exception as legacy_error:
-                    logging.error(
-                        f"Weapon detection is disabled because {model_path!r} could not be loaded "
-                        f"by Ultralytics ({ultralytics_error}) or YOLOv5 ({legacy_error}). "
-                        "Only load model files from trusted sources."
-                    )
+                    logging.info("Loaded configured weapon model from: %s", resolved_model_path)
+                except Exception as ultralytics_error:
+                    try:
+                        import yolov5
+                        import torch
+
+                        legacy_package_path = str(Path(yolov5.__file__).resolve().parent)
+                        if legacy_package_path not in sys.path:
+                            sys.path.insert(0, legacy_package_path)
+                        original_torch_load = torch.load
+                        if "weights_only" in inspect.signature(torch.load).parameters:
+                            def load_trusted_legacy_checkpoint(*args, **kwargs):
+                                kwargs["weights_only"] = False
+                                return original_torch_load(*args, **kwargs)
+
+                            torch.load = load_trusted_legacy_checkpoint
+                        try:
+                            self.yolo_model = yolov5.load(resolved_model_path, device="cpu", verbose=False)
+                        finally:
+                            torch.load = original_torch_load
+                        self.yolo_backend = "yolov5"
+                        self.weapon_model_name = os.path.basename(resolved_model_path)
+                        logging.info("Loaded legacy YOLOv5 weapon model from: %s", resolved_model_path)
+                    except Exception as legacy_error:
+                        logging.error(
+                            "Weapon detection is disabled because %s could not be loaded by Ultralytics "
+                            "(%s) or YOLOv5 (%s). Install ai_engine/requirements.txt with Python 3.10 "
+                            "and only load model files from a trusted source.",
+                            resolved_model_path,
+                            ultralytics_error,
+                            legacy_error,
+                        )
 
             if self.yolo_model:
-                names = self.yolo_model.names
-                labels = set(names.values() if isinstance(names, dict) else names)
-                supported_labels = {"firearm", "gun", "handgun", "knife", "pistol", "rifle", "shotgun", "weapon"}
-                if not any(set(re.findall(r"[a-z]+", label.lower())) & supported_labels for label in labels):
-                    logging.warning("The configured model has no supported weapon labels; weapon alerts are disabled for its classes.")
+                weapon_labels = supported_weapon_labels(self.yolo_model.names)
+                if weapon_labels:
+                    logging.info(
+                        "Weapon detection enabled using %s; supported labels: %s",
+                        self.yolo_backend,
+                        ", ".join(weapon_labels),
+                    )
+                else:
+                    logging.error("The configured model has no supported weapon labels; weapon detection is disabled.")
+                    self.yolo_model = None
+                    self.yolo_backend = None
         else:
             logging.warning(
-                "Weapon detection is disabled. Set WEAPON_MODEL_PATH to a weapon-trained model; "
-                "generic object models and image heuristics are not used for weapon alerts."
+                "Weapon detection is disabled because no model was configured and the bundled checkpoint "
+                "was not found at %s.",
+                DEFAULT_WEAPON_MODEL_PATH,
             )
 
         # Prefer MediaPipe Tasks, which is the supported API in current releases.
@@ -400,12 +438,29 @@ if __name__ == "__main__":
     parser.add_argument("--source", default=DEFAULT_SOURCE, help="RTSP stream URL (rtsp://...) or local video file path or camera index")
     parser.add_argument("--webhook", default=DEFAULT_WEBHOOK_URL, help="Express Backend Webhook Endpoint")
     parser.add_argument("--camera_id", type=int, default=CAMERA_ID, help="Camera ID in Postgres database")
+    parser.add_argument("--check-model", action="store_true", help="Load the weapon model and run a test-frame inference, then exit")
     args = parser.parse_args()
 
     # Convert numeric camera index if int
     src = int(args.source) if args.source.isdigit() else args.source
 
     engine = ThreatDetectionEngine(stream_source=src, webhook_url=args.webhook, camera_id=args.camera_id)
+    if args.check_model:
+        if engine.yolo_model is None or engine.yolo_backend is None:
+            logging.error("Weapon model check failed: no supported weapon model is loaded.")
+            raise SystemExit(2)
+        try:
+            detections = engine.detect_weapons_yolo(np.zeros((640, 640, 3), dtype=np.uint8))
+        except Exception:
+            logging.exception("Weapon model check failed during test-frame inference.")
+            raise SystemExit(2)
+        logging.info(
+            "Weapon model check passed: backend=%s, labels=%s, test-frame detections=%d",
+            engine.yolo_backend,
+            ", ".join(supported_weapon_labels(engine.yolo_model.names)),
+            len(detections),
+        )
+        raise SystemExit(0)
     try:
         engine.process_stream()
     except KeyboardInterrupt:

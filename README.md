@@ -1,27 +1,28 @@
 Integrated Security Monitoring & Emergency Response Platform
 
-An executive-ready security operations platform designed to strengthen existing CCTV infrastructure and support faster response to safety incidents. The system monitors live camera streams, identifies potential security events through structured video analysis, logs incidents with supporting evidence, and helps teams coordinate response actions through a clear operational dashboard.
+A prototype security-monitoring application that combines a React dashboard, an Express API, PostgreSQL persistence, a Python computer-vision service, and WebSocket incident updates. Features depend on configuring a real camera source, model dependencies, and external services; this project is not a certified or production-ready security system.
 
 ---
 
 Core Capabilities
 
-- Live Camera Monitoring: Tracks live surveillance feeds with clear incident overlays, event summaries, and continuous operational visibility.
-- Threat Detection & Classification: Identifies suspicious objects and emergency events using structured video review tools while supporting careful assessment of each alert.
-- Security Response Coordination: Enables staff to acknowledge incidents, escalate response actions, and record operational decisions from a single platform.
-- Multi-Channel Alerting: Pushes immediate notifications across connected communication and monitoring channels to support rapid intervention.
-- Evidence Review Workspace: Captures supporting imagery and incident context so response teams can assess severity, origin, and response actions quickly.
-- Audit Trail & Decision Tracking: Maintains a structured record of security activity, incident ownership, dispatch actions, and system accountability.
+- Camera viewing: The browser can display the local webcam for seeded `laptop://default` camera entries. Other camera URLs are not played by the current browser UI; a browser-compatible stream integration (such as WebRTC or HLS) is needed to display them.
+- AI detection: The Python engine can process a configured video source. The bundled `models/model.pt` is a legacy YOLOv5 checkpoint with `pistol`, `rifle`, and `shotgun` labels. Its class metadata has been inspected, but the checkpoint has not yet passed a real model-load and inference check in the currently available Python environment; see [AI engine setup and verification](#ai-engine-setup-and-verification).
+- Incident management: Detection webhook events can be stored in PostgreSQL (or temporary in-memory mode), reviewed, acknowledged, and resolved as false alarms or incidents. Manual test detections are simulations, not AI predictions.
+- Live dashboard updates: The backend broadcasts incident and camera events over WebSockets. The connection is not an authenticated stream.
+- Evidence and audit: Detection payloads may include an evidence frame. Incident actions and selected system events are recorded in the audit log.
+- Notifications: SMS and WhatsApp sending require valid Twilio configuration and recipients. Email sending is not implemented.
+- Dispatch: The dashboard dispatch controls currently show a simulated action; they do not contact responders or persist a dispatch through a backend endpoint.
 
 ---
 
 Operational Architecture
 
-1. Video Ingestion & Monitoring: Camera feeds are observed in real time and reviewed for unusual activity or risk indicators using the platform’s detection engine.
-2. Incident Event Trigger: When a risk threshold is reached, the platform records the relevant incident details and forwards the event for review and response handling.
-3. Operational Logging & Context: Detected events are stored with supporting metadata, camera references, severity, and response status for accountability.
-4. Live Response Broadcast: Security teams receive live status updates through connected dashboard channels and alert notifications.
-5. Response & Review Workflow: Operators investigate each event, assign ownership, confirm action, and maintain a clear audit trail for compliance and reporting.
+1. Video input: The Python engine reads its configured local camera, video file, or reachable stream. The source must be configured separately from the dashboard camera list.
+2. Detection event: Weapon detections use supported weapon labels from the configured model; fall detections use a pose-based heuristic. The AI Lab and camera test buttons can also create simulated detections.
+3. Incident recording: The backend validates the camera reference and stores incident, detection, evidence, and alert records in PostgreSQL when configured.
+4. Dashboard update: WebSockets notify connected dashboards of new incidents and status changes.
+5. Operator review: Authorized users can acknowledge and resolve incidents. Dispatch controls are currently simulated, and external notifications work only when their providers are configured.
 
 ---
 
@@ -40,7 +41,9 @@ docker compose up --build
 This starts:
 - PostgreSQL database on port `5432` with the required schema and seed data.
 - Application server on port `3000`.
-- Monitoring and detection services for live security processing.
+- Python AI service. For actual inference, set `AI_SOURCE` to a source reachable from the container and make sure `CAMERA_ID` matches a database camera. The default camera index `0` refers to a camera inside the container, not the Windows host, and may not be available.
+
+The Compose stack starting successfully does not by itself confirm that the AI source is open, the model loaded, or detection is working. Check the `ai_engine` container logs for model and video-source errors.
 
 Access the platform at: `http://localhost:3000`
 
@@ -86,14 +89,14 @@ For the currently verified pgAdmin-managed database:
 2. From the project root, run `npm run dev` and open `http://localhost:3000`.
 3. Sign in with an account already provisioned in the database. For a newly initialized database, use one of the accounts listed on the login screen.
 4. Configure real camera stream URLs before relying on live monitoring; the sample camera records use `laptop://default` placeholders.
-5. To use automated detection, run the AI engine with a real camera/video source and a compatible model. Weapon detection remains disabled until a weapon-trained model is configured.
-6. Configure valid Gemini or Twilio credentials only if you intend to use AI review or SMS/WhatsApp notifications; placeholder values do not enable those integrations.
+5. To verify the bundled weapon checkpoint loads and runs inference, activate the Python 3.10 environment and run `.\.venv\Scripts\python.exe ai_engine\main.py --check-model`. The engine uses `models/model.pt` by default; `WEAPON_MODEL_PATH` can override it. Run the normal engine command with a real camera/video source for live processing.
+6. Configure valid Gemini or Twilio credentials only if you intend to use uploaded-media review or SMS/WhatsApp notifications; placeholder values do not enable those integrations.
 
 Use `docker compose up --build` only when you want the complete containerized stack and its separate Compose PostgreSQL database. Set a real `POSTGRES_PASSWORD` in `.env` first. The external database credentials (`DB_*`) and Compose database credentials (`POSTGRES_*`) are independent.
 
 ### SMS and WhatsApp alerts (Twilio)
 
-Detection events send SMS and WhatsApp alerts to the recipients configured for each channel. Copy the Twilio settings into your local `.env` file (or the deployment's secret/environment settings). The values below are format examples only: the credentials, sender numbers, recipient numbers, template SID, and URL are not real and must be replaced before sending:
+Detection events can send SMS and WhatsApp alerts when the corresponding Twilio credentials, sender, and recipient settings are valid. Copy the Twilio settings into your local `.env` file (or the deployment's secret/environment settings). The values below are format examples only: the credentials, sender numbers, recipient numbers, template SID, and URL are not real and must be replaced before sending:
 
 ```dotenv
 TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
@@ -117,13 +120,13 @@ Use a Twilio SMS-capable sender for `TWILIO_PHONE_NUMBER` and a WhatsApp-enabled
 3. Set `ALERT_WHATSAPP_RECIPIENTS` to one or more opted-in recipient numbers in E.164 format, separated by commas. Keep these values in the ignored local `.env`; do not commit or paste credentials into chat.
 4. Restart the backend after editing `.env`. To trigger a test, submit a detection through the AI simulation or detection webhook. The dashboard's manual “Dispatch Alert” action does not send WhatsApp messages.
 
-The current local `.env` has a WhatsApp recipient list, but the Twilio account credentials, WhatsApp sender, and Content template SID are still unset or example values. Replace those with active Twilio values before testing. If using the Sandbox, use the sender and recipient-join instructions shown in your Twilio Console.
+Before presenting notifications as operational, verify a test message reaches an opted-in recipient and confirm its delivery status. Do not expose `.env` values in screenshots, source control, or a presentation.
 
 #### Email notification status
 
 Outbound email is **not implemented yet**. The `Email` channel in the database and sample alert data are not an email sender, and `SMTP_HOST` is currently only passed through Compose; application code does not use it. Email requires an email provider implementation (for example, Nodemailer with an SMTP relay), configuration for the SMTP host, port, TLS mode, username/password, sender address, and `ALERT_EMAIL_RECIPIENTS`, plus sending and recording email delivery results in the detection workflow. For Gmail, use an App Password with 2-Step Verification or an authorized Workspace SMTP relay, not your normal account password.
 
-2. Processing Service
+### AI engine setup and verification
 
 The AI Docker image uses Python 3.10. This version is required for the pinned YOLOv5 7.0.14 compatibility package used to load `models/model.pt`. The MediaPipe Pose Landmarker Lite task file is included at `models/pose_landmarker_lite.task`. The Python engine loads the root `.env` file.
 
@@ -147,7 +150,7 @@ Start the backend in one PowerShell window using `npm run dev`. In a second wind
 
 Set `AI_SOURCE` and `CAMERA_ID` in `.env`. For a network camera, set `AI_SOURCE` to its RTSP URL; for a local Python run, it can be a camera index or local video path. In Docker Compose, use a reachable RTSP URL; a camera index such as `0` refers to a camera inside the container, not the Windows host. `CAMERA_ID` must match an existing camera record in the database. You can override `AI_SOURCE` with `--source`.
 
-The supplied `models/model.pt` checkpoint contains the weapon classes `pistol`, `rifle`, and `shotgun`. It is a legacy YOLOv5 checkpoint, so the engine now includes a YOLOv5 7.0.14 compatibility loader as a fallback to the current Ultralytics loader. Set `WEAPON_MODEL_PATH=/models/model.pt` in `.env` (this is the Compose default); local Python resolves that mounted-style path to the project's `models` directory. The model must be from a trusted source because PyTorch `.pt` checkpoints can contain executable Python objects. Legacy YOLOv5 support is intended for Python 3.10, matching the AI Docker image.
+The supplied `models/model.pt` checkpoint contains the weapon classes `pistol`, `rifle`, and `shotgun`. It is a legacy YOLOv5 checkpoint, so the engine uses the pinned YOLOv5 7.0.14 compatibility loader when the current Ultralytics loader rejects the checkpoint. Local runs select `models/model.pt` by default; Compose mounts it at `/models/model.pt`. Run `.\.venv\Scripts\python.exe ai_engine\main.py --check-model` to confirm that the configured checkpoint loads, exposes supported weapon labels, and completes a test-frame inference. The model must be from a trusted source because PyTorch `.pt` checkpoints can contain executable Python objects. Legacy YOLOv5 support is intended for Python 3.10, matching the AI Docker image.
 
 The bundled `ai_engine/yolov8n.pt` is a separate general COCO model, not weapon-trained weights. The detector only emits alerts for labels `firearm`, `gun`, `handgun`, `knife`, `pistol`, `rifle`, `shotgun`, or `weapon`; generic object classes are not treated as weapon detections. If loading fails, check the startup log for the Ultralytics and YOLOv5 loader errors.
 
@@ -156,6 +159,18 @@ The same model path works for local Python and Compose: local runs resolve `/mod
 Detection evidence is stored in PostgreSQL as text data, with a 20 MB maximum
 per webhook event. For high-volume production use, move image bytes to dedicated
 file or object storage and retain only the reference in PostgreSQL.
+
+#### Current model verification status
+
+The checkpoint metadata identifies `pistol`, `rifle`, and `shotgun` classes, but this alone does not prove that the weights load or detect weapons accurately. On 2026-11-05, `python ai_engine\main.py --check-model` was run with the available Python 3.14.7 environment and failed: the installed Ultralytics loader rejected the legacy YOLOv5 checkpoint and the `yolov5` compatibility package was unavailable. The project AI image targets Python 3.10 with `yolov5==7.0.14`; verify the model in that supported environment before claiming weapon detection works.
+
+After installing the Python 3.10 AI dependencies, run:
+
+```powershell
+.\.venv\Scripts\python.exe ai_engine\main.py --check-model
+```
+
+The check must report `Weapon model check passed` and list the supported labels. It runs inference on a blank test frame to confirm the loader and prediction call work; it does not measure detection accuracy. Accuracy and false positives still need to be evaluated on representative, authorized footage. Only load trusted `.pt` files because PyTorch checkpoints can contain executable objects.
 
 ---
 
@@ -204,3 +219,28 @@ Outgoing Events:
 - `NEW_THREAT_DETECTION`: Raised when a critical incident is detected and needs immediate attention.
 - `INCIDENT_UPDATED`: Sent when an incident is acknowledged, updated, or resolved.
 - `CAMERA_UPDATED`: Sent when a camera status or configuration changes.
+
+---
+
+## Development checks
+
+Run these from the project root:
+
+```powershell
+npm run lint
+npm run build
+node --test tests/authorization.test.js
+py -3.10 -m unittest discover -s tests -p test_ai_engine.py -v
+```
+
+The Python tests cover mocked weapon-model result handling and the fall-detection pose path. They do not load `models/model.pt` or prove weapon-detection accuracy; use the `--check-model` command above for a real checkpoint load and inference check.
+
+## Demo and deployment limitations
+
+- Replace seeded `laptop://default` camera entries with your approved sources. The browser camera viewer is a local webcam preview, not a CCTV stream gateway.
+- Use a reachable video source for AI inference and a matching `CAMERA_ID`. Configure a separate stream bridge if you need RTSP displayed in the browser.
+- Label manual AI Lab and camera test events as simulations.
+- Dispatch is a UI simulation, not a responder integration.
+- SMS/WhatsApp require provider configuration; outbound email is not implemented.
+- Seeded demo accounts use shared example credentials and are for isolated local demonstrations only. Change or remove them before any shared or public deployment.
+- The project has not been validated as a production or safety-critical system. Test model accuracy, false positives, camera connectivity, notification delivery, access controls, and recovery behavior before operational use.

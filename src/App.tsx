@@ -9,7 +9,7 @@ import { AiSimulationPanel } from './components/AiSimulationPanel';
 import { AuditLogView } from './components/AuditLogView';
 import { User, Camera, Incident, AuditLog, DashboardSummary } from './types';
 import { canAccess } from '../auth.js';
-import { AlertOctagon, CheckCircle2, ShieldAlert } from 'lucide-react';
+import { ShieldAlert } from 'lucide-react';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -26,7 +26,6 @@ export default function App() {
   const [selectedIncident, setSelectedIncident] = useState<Incident | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [emergencyAlertMsg, setEmergencyAlertMsg] = useState<string | null>(null);
-  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const inactivityTimeoutRef = useRef<number | null>(null);
@@ -334,35 +333,6 @@ export default function App() {
     setDismissedAlertIds(new Set(incidents.map((incident) => incident.id)));
   };
 
-  const handleResetSystem = () => {
-    setResetConfirmOpen(true);
-  };
-
-  const confirmResetSystem = () => {
-    setResetConfirmOpen(false);
-    setEmergencyAlertMsg(null);
-    setSelectedIncident(null);
-    setIncidents([]);
-    setAuditLogs([]);
-    setCameras([]);
-    setSummary({
-      total_incidents: 0,
-      unacknowledged_incidents: 0,
-      active_alerts: 0,
-      active_cameras_count: 0,
-      total_cameras_count: 0,
-      system_health_pct: 100,
-      avg_response_time_minutes: 0,
-      incidents_by_severity: { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 },
-      incidents_by_type: {},
-      recent_incidents: [],
-    });
-  };
-
-  const cancelResetSystem = () => {
-    setResetConfirmOpen(false);
-  };
-
   const unackCount = incidents.filter((i) => i.response_status === 'unacknowledged').length;
 
   const severityStyleMap: Record<string, string> = {
@@ -592,10 +562,10 @@ export default function App() {
             </div>
 
             <button
-              onClick={handleResetSystem}
-              className="rounded-xl border border-red-700 bg-red-950/70 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.18em] text-red-100 transition hover:border-red-600 hover:bg-red-900/80"
+              onClick={() => void fetchData()}
+              className="rounded-xl border border-slate-700 bg-slate-900/70 px-3.5 py-2.5 text-xs font-semibold uppercase tracking-[0.18em] text-slate-100 transition hover:border-slate-600 hover:bg-slate-800"
             >
-              Reset dashboard
+              Refresh dashboard
             </button>
           </div>
         </div>
@@ -834,38 +804,6 @@ export default function App() {
           <button onClick={() => setEmergencyAlertMsg(null)} className="text-white hover:text-red-200">
             ✕
           </button>
-        </div>
-      )}
-
-      {resetConfirmOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-red-800/50 bg-gradient-to-b from-slate-900 to-slate-950 p-6 shadow-2xl shadow-red-950/50">
-            <div className="mb-4 flex items-center gap-3">
-              <div className="rounded-full bg-red-600/20 p-2 text-red-500">
-                <AlertOctagon className="w-5 h-5" />
-              </div>
-              <h2 className="text-lg font-bold text-slate-100">Dashboard Reset Confirmation</h2>
-            </div>
-            
-            <p className="mb-6 text-sm text-slate-300 leading-6">
-              This clears the current dashboard view only. It does not delete database records; refreshing the page will load them again. Continue?
-            </p>
-
-            <div className="flex gap-3">
-              <button
-                onClick={confirmResetSystem}
-                className="flex-1 rounded-lg bg-red-600 hover:bg-red-700 active:scale-95 text-white font-semibold text-sm px-4 py-2.5 transition-all shadow-lg shadow-red-900/30 border border-red-500/50"
-              >
-                Reset Dashboard
-              </button>
-              <button
-                onClick={cancelResetSystem}
-                className="flex-1 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 font-semibold text-sm px-4 py-2.5 transition-all border border-slate-700"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
         </div>
       )}
 

@@ -1,12 +1,19 @@
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ai_engine"))
-from main import ThreatDetectionEngine
+from main import (
+    DEFAULT_WEAPON_MODEL_PATH,
+    ThreatDetectionEngine,
+    configured_weapon_model_path,
+    resolve_model_path,
+    supported_weapon_labels,
+)
 
 
 class MockBox:
@@ -31,6 +38,26 @@ class MockLegacyWeaponModel:
 
 
 class WeaponDetectionTests(unittest.TestCase):
+    def test_bundled_weapon_checkpoint_is_the_default(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(configured_weapon_model_path(), str(DEFAULT_WEAPON_MODEL_PATH))
+
+    def test_explicit_model_path_takes_precedence(self):
+        with patch.dict("os.environ", {"WEAPON_MODEL_PATH": "custom.pt", "YOLO_MODEL_PATH": "legacy.pt"}, clear=True):
+            self.assertEqual(configured_weapon_model_path(), "custom.pt")
+
+    def test_docker_model_path_resolves_to_workspace_asset(self):
+        self.assertEqual(
+            Path(resolve_model_path("/models/model.pt")),
+            DEFAULT_WEAPON_MODEL_PATH.resolve(),
+        )
+
+    def test_only_supported_weapon_labels_are_enabled(self):
+        self.assertEqual(
+            supported_weapon_labels({0: "person", 1: "pistol", 2: "shotgun"}),
+            ["pistol", "shotgun"],
+        )
+
     def test_person_class_is_not_reported_as_a_weapon(self):
         engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
         engine.yolo_model = MockWeaponModel()

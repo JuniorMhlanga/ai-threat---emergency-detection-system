@@ -7,4 +7,6 @@
 
 The model is loaded by the MediaPipe Tasks API for pose landmarks used by the fall-posture heuristic.
 
-No weapon-trained weights are included. Place authorized Ultralytics weights in this directory and configure `WEAPON_MODEL_PATH` in `.env`; do not rename the general-purpose `ai_engine/yolov8n.pt` as a weapon model.
+`model.pt` is the included legacy YOLOv5 weapon checkpoint. Its embedded class labels are `pistol`, `rifle`, and `shotgun`. The AI engine selects it by default for local runs and the Compose service mounts it at `/models/model.pt`. The current Ultralytics package rejects this YOLOv5 checkpoint format, so the engine uses the pinned `yolov5==7.0.14` compatibility loader as a fallback.
+
+The checkpoint SHA-256 is `4b09056ab0d24f01e3db16140ef9df595924ea055f9c698a6f5ab1425ddab838`. PyTorch `.pt` checkpoints can contain executable Python objects: only load this checkpoint if its source is trusted. The separate `ai_engine/yolov8n.pt` file is a general-purpose model and is not used for weapon detection.
