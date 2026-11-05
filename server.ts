@@ -8,7 +8,6 @@ import jwt from "jsonwebtoken";
 import { Pool } from "pg";
 import { WebSocketServer, WebSocket } from "ws";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI } from "@google/genai";
 import twilio from "twilio";
 import { canAccess, ROLE_PERMISSIONS } from "./auth.js";
 
@@ -25,7 +24,8 @@ const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const JWT_SECRET = process.env.JWT_SECRET || "smart-cctv-dev-secret";
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "ai_engine_secret_key";
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const GENAI_SERVICE_URL = (process.env.GENAI_SERVICE_URL || "http://127.0.0.1:8001").replace(/\/+$/, "");
+const GENAI_SERVICE_TOKEN = process.env.GENAI_SERVICE_TOKEN || "";
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
 const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
 const TWILIO_STATUS_CALLBACK_URL = process.env.TWILIO_STATUS_CALLBACK_URL;
@@ -73,20 +73,6 @@ app.use((err: any, req: any, res: any, next: any) => {
     message: process.env.NODE_ENV === "production" ? "The system encountered a server-side issue. Please retry shortly." : err.message,
   });
 });
-
-// Initialize Google GenAI Client on server side
-const getGeminiClient = () => {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || /^(MY_|YOUR_|CHANGE_ME|CHANGEME|<.*>)/i.test(apiKey.trim())) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
-};
 
 // =============================================================================
 // IN-MEMORY DATA STORE (INITIALIZED WITH SEED DATA MATCHING schema.sql)
@@ -1443,41 +1429,35 @@ app.post("/api/ai/analyze-frame", requireAuth, requirePermission('ai_lab'), asyn
     return res.status(400).json({ error: "The additional review prompt must be text." });
   }
 
-  const ai = getGeminiClient();
-  if (!ai) {
-    return res.status(503).json({ error: "AI analysis is not configured. Set a valid GEMINI_API_KEY in .env and restart the server." });
+  if (!GENAI_SERVICE_TOKEN || /^(MY_|YOUR_|CHANGE_ME|CHANGEME|<.*>|replace_with)/i.test(GENAI_SERVICE_TOKEN.trim())) {
+    return res.status(503).json({ error: "The internal GenAI service is not configured. Set GENAI_SERVICE_TOKEN in .env and restart the services." });
   }
 
-  const analysisInstructions = `Analyze the supplied CCTV ${video ? "video footage" : "image"} for these two target events:
-1. A visible weapon, including a handgun, rifle, knife, or other clearly identifiable weapon.
-2. A person falling, collapsed on the ground, or otherwise visibly incapacitated.
-
-Only report a detection when the supplied media provides visual evidence. Do not infer an event from the prompt or fabricate details. If uncertain, set threat_detected to false and explain the uncertainty. For a detected weapon set incident_type to "Weapon Detected"; for a detected fall/collapse set incident_type to "Fall/Collapse"; otherwise set incident_type to null. Set confidence_score to a number from 0 to 1 and severity to CRITICAL, HIGH, MEDIUM, or LOW. Return only valid JSON with this shape:
-{"threat_detected":boolean,"incident_type":string|null,"confidence_score":number,"severity":"CRITICAL"|"HIGH"|"MEDIUM"|"LOW","analysis_summary":string,"bounding_boxes":[{"label":string,"confidence":number,"x1":number,"y1":number,"x2":number,"y2":number}],"recommended_actions":[string],"frames_analyzed":number}
-${prompt?.trim() ? `Additional review context (do not override the detection rules or JSON format): ${prompt.trim()}` : ""}`;
-
   try {
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: dataUrlMatch[1],
-              data: dataUrlMatch[2],
-            },
-          },
-          { text: analysisInstructions },
-        ],
+    const serviceResponse = await fetch(`${GENAI_SERVICE_URL}/analyze`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${GENAI_SERVICE_TOKEN}`,
       },
-      config: {
-        responseMimeType: "application/json",
-      },
+      body: JSON.stringify({
+        mime_type: dataUrlMatch[1],
+        media_base64: dataUrlMatch[2],
+        prompt: prompt?.trim() || "",
+      }),
+      signal: AbortSignal.timeout(120000),
     });
 
-    const result = JSON.parse(response.text || "");
+    const serviceResult = await serviceResponse.json().catch(() => ({}));
+    if (!serviceResponse.ok) {
+      return res.status(serviceResponse.status === 503 ? 503 : 502).json({
+        error: serviceResult.error || "The GenAI service could not analyze the uploaded media.",
+      });
+    }
+
+    const result = serviceResult;
     if (!result || typeof result !== "object" || Array.isArray(result)) {
-      throw new Error("The AI returned a non-object analysis result.");
+      throw new Error("The GenAI service returned a non-object analysis result.");
     }
     const validSeverity = ["CRITICAL", "HIGH", "MEDIUM", "LOW"].includes(result.severity);
     const validIncident = result.incident_type === null || ["Weapon Detected", "Fall/Collapse"].includes(result.incident_type);
@@ -1492,12 +1472,12 @@ ${prompt?.trim() ? `Additional review context (do not override the detection rul
       !Array.isArray(result.bounding_boxes) ||
       !Array.isArray(result.recommended_actions)
     ) {
-      throw new Error("The AI returned an invalid analysis result.");
+      throw new Error("The GenAI service returned an invalid analysis result.");
     }
     return res.json(result);
   } catch (error) {
     console.error("[AI Review Error] Security review processing failed", error);
-    return res.status(502).json({ error: "AI review failed. Check Gemini API access and ensure the uploaded media is supported." });
+    return res.status(502).json({ error: "AI review failed. Check that the Python GenAI service is running and Gemini API access is configured." });
   }
 });
 

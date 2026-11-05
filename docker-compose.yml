@@ -36,7 +36,8 @@ services:
       DB_NAME: ${POSTGRES_DB:-threat_detection_db}
       DB_USER: ${POSTGRES_USER:-threat_admin}
       DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-""}
+      GENAI_SERVICE_URL: http://genai:8001
+      GENAI_SERVICE_TOKEN: ${GENAI_SERVICE_TOKEN:-}
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
       TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
       TWILIO_PHONE_NUMBER: ${TWILIO_PHONE_NUMBER:-}
@@ -49,8 +50,29 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      genai:
+        condition: service_healthy
 
-  # 3. Python Computer Vision AI Inference Engine
+  # 3. Python GenAI service used for uploaded-media review.
+  genai:
+    build:
+      context: ./genai_service
+      dockerfile: Dockerfile
+    container_name: threat_detection_genai
+    restart: unless-stopped
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      GENAI_SERVICE_TOKEN: ${GENAI_SERVICE_TOKEN:-}
+      GENAI_SERVICE_HOST: 0.0.0.0
+      GENAI_SERVICE_PORT: "8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # 4. Python 3.10 computer-vision inference engine.
   ai_engine:
     build:
       context: ./ai_engine
