@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { randomBytes } from "crypto";
 import express from "express";
 import path from "path";
 import http from "http";
@@ -22,8 +23,30 @@ declare global {
 // Initialize Express & HTTP Server
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-const JWT_SECRET = process.env.JWT_SECRET || "smart-cctv-dev-secret";
-const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "ai_engine_secret_key";
+const IS_PRODUCTION = process.env.NODE_ENV === "production";
+const SECRET_PLACEHOLDER_PATTERN = /^(MY_|YOUR_|CHANGE_ME|CHANGEME|<.*>|replace_with)/i;
+function configuredSecret(name: string, developmentFallback: string) {
+  const value = process.env[name]?.trim();
+  if (IS_PRODUCTION && (!value || value.length < 32 || SECRET_PLACEHOLDER_PATTERN.test(value))) {
+    throw new Error(`${name} must be configured with a non-placeholder value of at least 32 characters in production.`);
+  }
+  if (!value) {
+    console.warn(`[Security] ${name} is unset; using a development-only fallback. Do not expose this server.`);
+    return developmentFallback;
+  }
+  return value;
+}
+const JWT_SECRET = configuredSecret("JWT_SECRET", "smart-cctv-dev-secret");
+const WEBHOOK_SECRET = configuredSecret("WEBHOOK_SECRET", "ai_engine_secret_key");
+const INITIAL_ADMIN_PASSWORD = process.env.INITIAL_ADMIN_PASSWORD?.trim();
+const DEMO_PASSWORD_HASHES = [
+  "$2b$10$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW",
+  "$2a$10$PgCXvCdV43NnZHO6Q8Ho/.QUruJuZA5PoP2n3wl5GdMj5v4Ny78p.",
+];
+if (IS_PRODUCTION && INITIAL_ADMIN_PASSWORD &&
+  (INITIAL_ADMIN_PASSWORD.length < 12 || SECRET_PLACEHOLDER_PATTERN.test(INITIAL_ADMIN_PASSWORD))) {
+  throw new Error("INITIAL_ADMIN_PASSWORD must be a non-placeholder value of at least 12 characters in production.");
+}
 const GENAI_SERVICE_URL = (process.env.GENAI_SERVICE_URL || "http://127.0.0.1:8001").replace(/\/+$/, "");
 const GENAI_SERVICE_TOKEN = process.env.GENAI_SERVICE_TOKEN || "";
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
@@ -56,6 +79,9 @@ const pool = DB_ENABLED ? new Pool({
     ? { ssl: { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false" } }
     : {}),
 }) : null;
+if (IS_PRODUCTION && !pool) {
+  throw new Error("PostgreSQL must be configured in production; in-memory demo accounts are development-only.");
+}
 if (pool) {
   pool.on("error", error => {
     console.error("[Database Error] Unexpected PostgreSQL pool error", error);
@@ -245,21 +271,54 @@ async function ensureDatabaseReady() {
 
   const userCount = await pool.query('SELECT COUNT(*)::int AS count FROM users');
   if (userCount.rows[0].count === 0) {
-    const passwordHash = await bcrypt.hash('admin123', 10);
-    await pool.query(`
-        INSERT INTO users (username, password_hash, role_id) VALUES
-          ('admin', $1, 1),
-          ('officer_john', $1, 2),
-          ('dispatcher_sara', $1, 3),
-          ('auditor_lee', $1, 4);
-      `, [passwordHash]);
+    if (IS_PRODUCTION && !INITIAL_ADMIN_PASSWORD) {
+      throw new Error("Set INITIAL_ADMIN_PASSWORD before starting with an empty production database.");
+    }
+    const passwordHash = await bcrypt.hash(IS_PRODUCTION ? INITIAL_ADMIN_PASSWORD! : 'admin123', 10);
+    if (IS_PRODUCTION) {
+      await pool.query(
+        'INSERT INTO users (username, password_hash, role_id) VALUES ($1, $2, 1)',
+        ['admin', passwordHash]
+      );
+    } else {
+      await pool.query(`
+          INSERT INTO users (username, password_hash, role_id) VALUES
+            ('admin', $1, 1),
+            ('officer_john', $1, 2),
+            ('dispatcher_sara', $1, 3),
+            ('auditor_lee', $1, 4);
+        `, [passwordHash]);
+    }
+  } else {
+    const defaultPasswordUsers = await pool.query(
+      'SELECT id, username FROM users WHERE password_hash = ANY($1::text[])',
+      [DEMO_PASSWORD_HASHES]
+    );
+    if (defaultPasswordUsers.rows.length > 0) {
+      if (!INITIAL_ADMIN_PASSWORD) {
+        if (IS_PRODUCTION) {
+          throw new Error("The database still contains demo credentials. Set INITIAL_ADMIN_PASSWORD to replace them before production startup.");
+        }
+      }
+      for (const user of defaultPasswordUsers.rows) {
+        const password = IS_PRODUCTION && user.username.toLowerCase() !== 'admin'
+          ? randomBytes(32).toString('hex')
+          : IS_PRODUCTION ? INITIAL_ADMIN_PASSWORD! : 'admin123';
+        const passwordHash = await bcrypt.hash(password, 10);
+        await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [passwordHash, user.id]);
+      }
+    }
   }
 
   const auditorRole = await pool.query("SELECT id FROM roles WHERE name = 'Auditor'");
   if (auditorRole.rows[0]) {
     const auditorUser = await pool.query("SELECT 1 FROM users WHERE username = 'auditor_lee'");
     if (auditorUser.rowCount === 0) {
-      const passwordHash = await bcrypt.hash('admin123', 10);
+      if (IS_PRODUCTION && !INITIAL_ADMIN_PASSWORD) {
+        throw new Error("Set INITIAL_ADMIN_PASSWORD before creating production seed users.");
+      }
+      const password = IS_PRODUCTION ? randomBytes(32).toString('hex') : 'admin123';
+      const passwordHash = await bcrypt.hash(password, 10);
       await pool.query(
         'INSERT INTO users (username, password_hash, role_id) VALUES ($1, $2, $3)',
         ['auditor_lee', passwordHash, auditorRole.rows[0].id]
@@ -573,35 +632,65 @@ const wss = new WebSocketServer({ server });
 function broadcastWebSocketMessage(event: string, payload: any) {
   const message = JSON.stringify({ event, payload, timestamp: new Date().toISOString() });
   wss.clients.forEach((client) => {
-    if (client.readyState === WebSocket.OPEN) {
+    if (client.readyState === WebSocket.OPEN && authenticatedWebSocketClients.has(client)) {
       client.send(message);
     }
   });
 }
 
+const authenticatedWebSocketClients = new WeakSet<WebSocket>();
+
 wss.on("connection", (ws) => {
-  console.log("[WebSocket] Client connected to live threat stream.");
-  
-  // Send current active metrics and recent incidents on connect
-  ws.send(JSON.stringify({
-    event: "CONNECTED",
-    payload: {
-      message: "Connected to secure monitoring relay",
-      active_cameras: cameras.filter(c => c.status === "active").length,
-      unacknowledged_incidents: incidents.filter(i => i.response_status === "unacknowledged").length
+  const authenticationTimeout = setTimeout(() => {
+    if (!authenticatedWebSocketClients.has(ws)) {
+      ws.close(1008, "Authentication required");
     }
-  }));
+  }, 5000);
 
   ws.on("message", (data) => {
+    let parsed: any;
     try {
-      const parsed = JSON.parse(data.toString());
-      if (parsed.type === "PING") {
-        ws.send(JSON.stringify({ event: "PONG" }));
-      }
+      parsed = JSON.parse(data.toString());
     } catch (err) {
-      // ignore
+      ws.close(1008, "Invalid message");
+      return;
+    }
+
+    if (!authenticatedWebSocketClients.has(ws)) {
+      if (parsed.type !== "AUTH" || typeof parsed.token !== "string") {
+        ws.close(1008, "Authentication required");
+        return;
+      }
+
+      try {
+        const decoded = jwt.verify(parsed.token, JWT_SECRET) as { id: number; username: string; role_id: number };
+        if (!canAccess(decoded.role_id, "dashboard")) {
+          ws.close(1008, "Access denied");
+          return;
+        }
+        authenticatedWebSocketClients.add(ws);
+        clearTimeout(authenticationTimeout);
+        console.log("[WebSocket] Authenticated client connected to live threat stream.");
+        ws.send(JSON.stringify({
+          event: "CONNECTED",
+          payload: {
+            message: "Connected to secure monitoring relay",
+            active_cameras: cameras.filter(c => c.status === "active").length,
+            unacknowledged_incidents: incidents.filter(i => i.response_status === "unacknowledged").length
+          }
+        }));
+      } catch (error) {
+        ws.close(1008, "Authentication failed");
+      }
+      return;
+    }
+
+    if (parsed.type === "PING") {
+      ws.send(JSON.stringify({ event: "PONG" }));
     }
   });
+
+  ws.on("close", () => clearTimeout(authenticationTimeout));
 });
 
 // =============================================================================
@@ -1142,8 +1231,21 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
   try {
     const { camera_id, incident_type, severity, model_name, confidence_score, metadata, evidence_image } = req.body;
 
-    if (!incident_type || confidence_score === undefined) {
+    if (typeof incident_type !== "string" || !incident_type.trim() || typeof confidence_score !== "number" ||
+      !Number.isFinite(confidence_score) || confidence_score < 0 || confidence_score > 1) {
       return res.status(400).json({ error: "Missing required fields: incident_type and confidence_score" });
+    }
+    if (severity !== undefined && !["CRITICAL", "HIGH", "MEDIUM", "LOW"].includes(severity)) {
+      return res.status(400).json({ error: "severity must be CRITICAL, HIGH, MEDIUM, or LOW" });
+    }
+    if (camera_id !== undefined && (!Number.isInteger(camera_id) || camera_id < 1)) {
+      return res.status(400).json({ error: "camera_id must be a positive integer" });
+    }
+    if (model_name !== undefined && (typeof model_name !== "string" || !model_name.trim())) {
+      return res.status(400).json({ error: "model_name must be non-empty text" });
+    }
+    if (metadata !== undefined && (metadata === null || typeof metadata !== "object" || Array.isArray(metadata))) {
+      return res.status(400).json({ error: "metadata must be a JSON object" });
     }
     if (evidence_image !== undefined && evidence_image !== null && typeof evidence_image !== "string") {
       return res.status(400).json({ error: "evidence_image must be a string or null" });
@@ -1152,7 +1254,7 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
       return res.status(413).json({ error: "Evidence image exceeds the 20 MB limit" });
     }
 
-    const camId = camera_id ? parseInt(camera_id, 10) : 1;
+    const camId = camera_id ?? 1;
     let cam = cameras.find(c => c.id === camId) || cameras[0];
     if (pool) {
       const cameraResult = await pool.query(
@@ -1192,7 +1294,7 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
           `INSERT INTO detections (incident_id, model_name, confidence_score, metadata, evidence_image_path, created_at)
            VALUES ($1, $2, $3, $4, $5, $6)
            RETURNING id`,
-          [newIncidentId, model_name || "VisionEngine", parseFloat(confidence_score), JSON.stringify(metadata || { bbox: [120, 80, 320, 280] }), evidence_image || null, now]
+          [newIncidentId, model_name || "VisionEngine", confidence_score, JSON.stringify(metadata || {}), evidence_image || null, now]
         );
         detectionId = detectionResult.rows[0].id;
 
@@ -1241,8 +1343,8 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
       id: detectionId,
       incident_id: newIncidentId,
       model_name: model_name || "VisionEngine",
-      confidence_score: parseFloat(confidence_score),
-      metadata: metadata || { bbox: [120, 80, 320, 280] },
+      confidence_score,
+      metadata: metadata || {},
       evidence_image_path: evidence_image || null,
       created_at: now,
     };

@@ -14,7 +14,7 @@ import { ShieldAlert } from 'lucide-react';
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
-  const [loginForm, setLoginForm] = useState({ username: 'admin', password: 'admin123' });
+  const [loginForm, setLoginForm] = useState({ username: '', password: '' });
   const [loginError, setLoginError] = useState('');
 
   const [activeTab, setActiveTab] = useState<'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs'>('dashboard');
@@ -122,7 +122,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUser || !accessToken) return;
     fetchData();
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -131,14 +131,16 @@ export default function App() {
     wsRef.current = ws;
 
     ws.onopen = () => {
-      console.log('[WebSocket] Connected to Smart CCTV Relay.');
-      setWsConnected(true);
+      ws.send(JSON.stringify({ type: 'AUTH', token: accessToken }));
     };
 
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
-        if (data.event === 'NEW_THREAT_DETECTION') {
+        if (data.event === 'CONNECTED') {
+          console.log('[WebSocket] Connected to Smart CCTV Relay.');
+          setWsConnected(true);
+        } else if (data.event === 'NEW_THREAT_DETECTION') {
           fetchData();
           setEmergencyAlertMsg(`CRITICAL THREAT: ${data.payload.incident.incident_type} flagged on Camera #${data.payload.incident.camera_id}`);
           setTimeout(() => setEmergencyAlertMsg(null), 6000);

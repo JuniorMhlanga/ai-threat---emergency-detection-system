@@ -130,11 +130,11 @@ INSERT INTO roles (id, name, description) VALUES
 -- Reset Sequence for Roles
 SELECT setval('roles_id_seq', (SELECT MAX(id) FROM roles));
 
--- 2. Users Seed (Password: 'admin123' hashed with bcrypt or standard sha256 secure credential placeholder)
+-- 2. Development seed users (Password: 'admin123'; production startup replaces this hash)
 INSERT INTO users (id, username, password_hash, role_id) VALUES
-(1, 'admin', '$2b$10$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW', 1),
-(2, 'officer_john', '$2b$10$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW', 2),
-(3, 'dispatcher_sara', '$2b$10$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW', 3);
+(1, 'admin', '$2a$10$PgCXvCdV43NnZHO6Q8Ho/.QUruJuZA5PoP2n3wl5GdMj5v4Ny78p.', 1),
+(2, 'officer_john', '$2a$10$PgCXvCdV43NnZHO6Q8Ho/.QUruJuZA5PoP2n3wl5GdMj5v4Ny78p.', 2),
+(3, 'dispatcher_sara', '$2a$10$PgCXvCdV43NnZHO6Q8Ho/.QUruJuZA5PoP2n3wl5GdMj5v4Ny78p.', 3);
 
 SELECT setval('users_id_seq', (SELECT MAX(id) FROM users));
 

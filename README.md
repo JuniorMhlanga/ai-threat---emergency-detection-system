@@ -9,7 +9,7 @@ Core Capabilities
 - Camera viewing: The browser can display the local webcam for seeded `laptop://default` camera entries. Other camera URLs are not played by the current browser UI; a browser-compatible stream integration (such as WebRTC or HLS) is needed to display them.
 - AI detection: The Python engine can process a configured video source. The bundled `models/model.pt` has `pistol`, `rifle`, and `shotgun` labels, but its real load check fails even in the supported Python 3.10 environment because the checkpoint references a custom `models.common.MP` class missing from the installed YOLOv5 loader. Weapon detection is therefore disabled until the checkpoint's matching architecture is provided or the model is exported/retrained in a supported format; see [AI engine setup and verification](#ai-engine-setup-and-verification).
 - Incident management: Detection webhook events can be stored in PostgreSQL (or temporary in-memory mode), reviewed, acknowledged, and resolved as false alarms or incidents. Manual test detections are simulations, not AI predictions.
-- Live dashboard updates: The backend broadcasts incident and camera events over WebSockets. The connection is not an authenticated stream.
+- Live dashboard updates: The backend broadcasts incident and camera events over WebSockets after validating the user's dashboard permission.
 - Evidence and audit: Detection payloads may include an evidence frame. Incident actions and selected system events are recorded in the audit log.
 - Notifications: SMS and WhatsApp sending require valid Twilio configuration and recipients. Email sending is not implemented.
 - Dispatch: The dashboard dispatch controls currently show a simulated action; they do not contact responders or persist a dispatch through a backend endpoint.
@@ -34,7 +34,8 @@ Ensure Docker and Docker Compose are installed, then run:
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-# Set POSTGRES_PASSWORD to a strong local password in .env.
+# Set POSTGRES_PASSWORD, JWT_SECRET, WEBHOOK_SECRET, and INITIAL_ADMIN_PASSWORD in .env.
+# Generate each secret independently: python -c "import secrets; print(secrets.token_urlsafe(32))"
 docker compose up --build
 ```
 
@@ -87,13 +88,13 @@ When PostgreSQL is configured, the server checks the connection at startup and p
 For the currently verified pgAdmin-managed database:
 
 1. Run `npm install` once if dependencies are not installed.
-2. From the project root, run `npm run dev` and open `http://localhost:3000`.
-3. Sign in with an account already provisioned in the database. For a newly initialized database, use one of the accounts listed on the login screen.
+2. From the project root, run `npm run dev` and open `http://localhost:3000`. If running the AI engine locally, configure the same `WEBHOOK_SECRET` in `.env`.
+3. Sign in with an account already provisioned in the database. The isolated development seed uses `admin` / `admin123`; do not use these credentials in a shared or production deployment.
 4. Configure real camera stream URLs before relying on live monitoring; the sample camera records use `laptop://default` placeholders.
 5. To verify the bundled weapon checkpoint loads and runs inference, activate the Python 3.10 environment and run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model`. The engine uses `models/model.pt` by default; `WEAPON_MODEL_PATH` can override it. Run the normal engine command with a real camera/video source for live processing.
 6. Configure valid Gemini or Twilio credentials only if you intend to use uploaded-media review or SMS/WhatsApp notifications; placeholder values do not enable those integrations.
 
-Use `docker compose up --build` only when you want the complete containerized stack and its separate Compose PostgreSQL database. Set a real `POSTGRES_PASSWORD` in `.env` first. The external database credentials (`DB_*`) and Compose database credentials (`POSTGRES_*`) are independent.
+Use `docker compose up --build` only when you want the complete containerized stack and its separate Compose PostgreSQL database. Set a real `POSTGRES_PASSWORD`, `JWT_SECRET`, `WEBHOOK_SECRET`, and `INITIAL_ADMIN_PASSWORD` in `.env` first. Production requires independent JWT and webhook secrets of at least 32 characters. On first startup, `INITIAL_ADMIN_PASSWORD` replaces any bundled demo password; other bundled demo users are disabled. The external database credentials (`DB_*`) and Compose database credentials (`POSTGRES_*`) are independent.
 
 ### Gemini integration
 
@@ -233,7 +234,7 @@ Monitoring & Reporting
 
 Real-Time Event Protocol
 
-Connect via WebSockets to `ws://localhost:3000`.
+Connect via WebSockets to `ws://localhost:3000`. Send an `AUTH` message containing the login token immediately after connecting; unauthenticated clients are closed, and only authenticated users with dashboard access receive events.
 
 Outgoing Events:
 - `NEW_THREAT_DETECTION`: Raised when a critical incident is detected and needs immediate attention.

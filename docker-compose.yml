@@ -36,6 +36,9 @@ services:
       DB_NAME: ${POSTGRES_DB:-threat_detection_db}
       DB_USER: ${POSTGRES_USER:-threat_admin}
       DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Set WEBHOOK_SECRET in .env}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
       GENAI_SERVICE_URL: http://genai:8001
       GENAI_SERVICE_TOKEN: ${GENAI_SERVICE_TOKEN:-}
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
@@ -87,6 +90,7 @@ services:
       CAMERA_ID: ${CAMERA_ID:-1}
       POSE_MODEL_PATH: /models/pose_landmarker_lite.task
       WEAPON_MODEL_PATH: ${WEAPON_MODEL_PATH:-/models/model.pt}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Set WEBHOOK_SECRET in .env}
     volumes:
       - ./models:/models:ro
     depends_on:
