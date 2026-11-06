@@ -153,7 +153,7 @@ class GenAIRequestHandler(BaseHTTPRequestHandler):
             self._send_json(503, {"error": "Gemini API is not configured."})
             return
 
-        model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
         try:
             result = analyze_media(mime_type, media_bytes, prompt, api_key, model)
         except Exception:

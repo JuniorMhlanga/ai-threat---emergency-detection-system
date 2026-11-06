@@ -11,7 +11,7 @@ Core Capabilities
 - Incident management: Detection webhook events can be stored in PostgreSQL (or temporary in-memory mode), reviewed, acknowledged, and resolved as false alarms or incidents. Manual test detections are simulations, not AI predictions.
 - Live dashboard updates: The backend broadcasts incident and camera events over WebSockets after validating the user's dashboard permission.
 - Evidence and audit: Detection payloads may include an evidence frame. Incident actions and selected system events are recorded in the audit log.
-- Notifications: SMS and WhatsApp sending require valid Twilio configuration and recipients. Email sending is not implemented.
+- Notifications: SMS and WhatsApp sending require valid Twilio configuration and recipients. Email alerts use the configured SMTP relay.
 - Dispatch: The dashboard dispatch controls currently show a simulated action; they do not contact responders or persist a dispatch through a backend endpoint.
 
 ---
@@ -92,7 +92,7 @@ For the currently verified pgAdmin-managed database:
 3. Sign in with an account already provisioned in the database. The isolated development seed uses `admin` / `admin123`; do not use these credentials in a shared or production deployment.
 4. Configure real camera stream URLs before relying on live monitoring; the sample camera records use `laptop://default` placeholders.
 5. To verify the bundled weapon checkpoint loads and runs inference, activate the Python 3.10 environment and run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model`. The engine uses `models/model.pt` by default; `WEAPON_MODEL_PATH` can override it. Run the normal engine command with a real camera/video source for live processing.
-6. Configure valid Gemini or Twilio credentials only if you intend to use uploaded-media review or SMS/WhatsApp notifications; placeholder values do not enable those integrations.
+6. Configure valid Gemini, Twilio, or SMTP credentials only if you intend to use the corresponding integrations; placeholder values do not enable those integrations.
 
 Use `docker compose up --build` only when you want the complete containerized stack and its separate Compose PostgreSQL database. Set a real `POSTGRES_PASSWORD`, `JWT_SECRET`, `WEBHOOK_SECRET`, and `INITIAL_ADMIN_PASSWORD` in `.env` first. Production requires independent JWT and webhook secrets of at least 32 characters. On first startup, `INITIAL_ADMIN_PASSWORD` replaces any bundled demo password; other bundled demo users are disabled. The external database credentials (`DB_*`) and Compose database credentials (`POSTGRES_*`) are independent.
 
@@ -114,6 +114,8 @@ For local development:
 4. Sign in with an account allowed to access the Review Lab, upload a supported image or video smaller than 14 MB, and run the review.
 
 The Express endpoint is `POST /api/ai/analyze-frame`. The internal Python service accepts requests only with the shared bearer token and should not be exposed publicly. In Docker Compose it stays on the private Compose network; `docker compose up --build` starts the service alongside the backend. A missing or placeholder Gemini key returns a configuration error. Gemini media review is distinct from live weapon detection and does not replace the Python 3.10 YOLO/MediaPipe engine.
+
+When a review detects a supported threat, the incident stores the exact uploaded image as evidence. For video uploads, the browser captures a JPEG frame at the video's midpoint and stores it with the incident. If it cannot capture that frame, the incident is not created and the Review Lab reports the error. This applies to Review Lab incidents; manual simulation events do not include captured evidence.
 
 ### SMS and WhatsApp alerts (Twilio)
 
@@ -145,7 +147,21 @@ Before presenting notifications as operational, verify a test message reaches an
 
 #### Email notification status
 
-Outbound email is **not implemented yet**. The `Email` channel in the database and sample alert data are not an email sender, and `SMTP_HOST` is currently only passed through Compose; application code does not use it. Email requires an email provider implementation (for example, Nodemailer with an SMTP relay), configuration for the SMTP host, port, TLS mode, username/password, sender address, and `ALERT_EMAIL_RECIPIENTS`, plus sending and recording email delivery results in the detection workflow. For Gmail, use an App Password with 2-Step Verification or an authorized Workspace SMTP relay, not your normal account password.
+Each detection event sends an email alert to every address in `ALERT_EMAIL_RECIPIENTS` when SMTP is configured. The message includes the incident type, severity, camera location, timestamp, and incident ID. Email times are converted from the stored UTC timestamp to `INCIDENT_TIME_ZONE` (default `Africa/Johannesburg`) and include the timezone label. Incident timestamps remain stored in UTC. Email delivery attempts and failures are recorded in the incident's `alerts` rows. A `sent` status means the SMTP server accepted the message; it does not confirm delivery to the recipient's inbox.
+
+Configure these values in `.env` for local runs and restart the backend after changes:
+
+```dotenv
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_SECURE=false
+SMTP_USER=your-sender@gmail.com
+SMTP_PASSWORD=your-provider-app-password
+SMTP_FROM=your-sender@gmail.com
+ALERT_EMAIL_RECIPIENTS=recipient@example.com
+```
+
+For port 587, set `SMTP_SECURE=false` to use required STARTTLS. For implicit TLS, use the provider's SSL port (commonly 465) and set `SMTP_SECURE=true`. Gmail requires an App Password with 2-Step Verification or an authorized Workspace SMTP relay, not your normal account password. Gmail App Passwords formatted with spaces are normalized by the application. In Docker Compose, the backend receives all of these values from the root `.env`; rebuild/recreate the backend after changing the configuration. If SMTP or recipients are missing or invalid, the app records a failed Email alert instead of silently skipping the channel.
 
 ### AI engine setup and verification
 
@@ -213,7 +229,10 @@ The PostgreSQL schema in `schema.sql` supports the platform’s core operational
 API Overview
 
 Authentication
-- `POST /api/auth/login`: Authenticates a user session for secure access.
+- `POST /api/auth/login`: Authenticates a user and creates an eight-hour server-tracked session.
+- `POST /api/auth/logout`: Revokes the authenticated session; its API and WebSocket access ends immediately.
+
+The browser does not persist login credentials between page loads. Logging out revokes the server session, and returning to a cached page through browser Back requires signing in again.
 
 Camera Management
 - `GET /api/cameras`: Retrieves configured monitoring feeds.
@@ -263,6 +282,6 @@ The Python tests cover mocked weapon-model result handling and the fall-detectio
 - Use a reachable video source for AI inference and a matching `CAMERA_ID`. Configure a separate stream bridge if you need RTSP displayed in the browser.
 - Label manual AI Lab and camera test events as simulations.
 - Dispatch is a UI simulation, not a responder integration.
-- SMS/WhatsApp require provider configuration; outbound email is not implemented.
+- SMS/WhatsApp require valid provider configuration. Email alerts are implemented but require working SMTP credentials and recipients; verify delivery before presenting notifications as operational.
 - Seeded demo accounts use shared example credentials and are for isolated local demonstrations only. Change or remove them before any shared or public deployment.
 - The project has not been validated as a production or safety-critical system. Test model accuracy, false positives, camera connectivity, notification delivery, access controls, and recovery behavior before operational use.

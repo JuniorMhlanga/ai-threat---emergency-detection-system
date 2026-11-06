@@ -121,11 +121,13 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
                 )}
                 
                 {/* Visual Bounding Box Overlay */}
-                <div className="absolute inset-4 border-2 border-red-500 bg-red-500/10 rounded pointer-events-none flex flex-col justify-between p-2">
-                  <span className="bg-red-600 text-white text-[9px] font-mono font-bold px-1 rounded w-max">
-                    {detection?.model_name || 'YOLOv8'} - CONF: {((detection?.confidence_score || 0.94) * 100).toFixed(1)}%
-                  </span>
-                </div>
+                {detection?.metadata.bbox?.length === 4 && (
+                  <div className="absolute inset-4 border-2 border-red-500 bg-red-500/10 rounded pointer-events-none flex flex-col justify-between p-2">
+                    <span className="bg-red-600 text-white text-[9px] font-mono font-bold px-1 rounded w-max">
+                      {detection.model_name} - CONF: {(detection.confidence_score * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
 

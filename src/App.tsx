@@ -61,19 +61,8 @@ export default function App() {
   }, [currentUser, visibleTabs, activeTab]);
 
   useEffect(() => {
-    const savedUser = localStorage.getItem('smart-cctv-user');
-    const savedToken = localStorage.getItem('smart-cctv-token');
-    if (savedUser) {
-      try {
-        const parsedUser = JSON.parse(savedUser) as User;
-        setCurrentUser(parsedUser);
-      } catch (error) {
-        localStorage.removeItem('smart-cctv-user');
-      }
-    }
-    if (savedToken) {
-      setAccessToken(savedToken);
-    }
+    localStorage.removeItem('smart-cctv-user');
+    localStorage.removeItem('smart-cctv-token');
   }, []);
 
   const fetchData = async () => {
@@ -182,14 +171,13 @@ export default function App() {
       const token = data.token;
       setCurrentUser(user);
       setAccessToken(token);
-      localStorage.setItem('smart-cctv-user', JSON.stringify(user));
-      localStorage.setItem('smart-cctv-token', token);
     } catch (error) {
       setLoginError('Login failed. Please try again.');
     }
   };
 
   const handleLogout = () => {
+    const token = accessToken;
     if (inactivityTimeoutRef.current) {
       window.clearTimeout(inactivityTimeoutRef.current);
       inactivityTimeoutRef.current = null;
@@ -199,10 +187,42 @@ export default function App() {
     setAccessToken(null);
     setSelectedIncident(null);
     setActiveTab('dashboard');
+    setSummary(null);
+    setCameras([]);
+    setIncidents([]);
     setDismissedAlertIds(new Set());
+    setAuditLogs([]);
+    setEmergencyAlertMsg(null);
+    setLoginForm({ username: '', password: '' });
+    setLoginError('');
     localStorage.removeItem('smart-cctv-user');
     localStorage.removeItem('smart-cctv-token');
+
+    if (token) {
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        keepalive: true,
+      }).then((res) => {
+        if (!res.ok && res.status !== 401) {
+          console.error('Failed to revoke authenticated session:', res.status);
+        }
+      }).catch((error) => {
+        console.error('Failed to revoke authenticated session:', error);
+      });
+    }
   };
+
+  useEffect(() => {
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        handleLogout();
+      }
+    };
+
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
+  }, [accessToken]);
 
   useEffect(() => {
     if (!currentUser || currentUser.role_id !== 1 || activeTab !== 'dashboard') {
@@ -286,7 +306,13 @@ export default function App() {
     }
   };
 
-  const handleTriggerWebhook = async (cameraId: number, incidentType: 'Weapon Detected' | 'Fall/Collapse', conf: number = 0.94) => {
+  const handleTriggerWebhook = async (
+    cameraId: number,
+    incidentType: 'Weapon Detected' | 'Fall/Collapse',
+    conf: number = 0.94,
+    evidenceImage?: string,
+    analysisMetadata?: Record<string, unknown>,
+  ) => {
     if (!currentUser || !hasAccess('ai_lab')) return;
 
     try {
@@ -297,9 +323,12 @@ export default function App() {
           camera_id: cameraId,
           incident_type: incidentType,
           severity: incidentType === 'Weapon Detected' ? 'CRITICAL' : 'HIGH',
-          model_name: incidentType === 'Weapon Detected' ? 'YOLOv8x-Weapon' : 'PoseNet-FallDetect',
+          model_name: analysisMetadata
+            ? 'Gemini Review Lab'
+            : incidentType === 'Weapon Detected' ? 'YOLOv8x-Weapon' : 'PoseNet-FallDetect',
           confidence_score: conf,
-          metadata: { bbox: [240, 180, 360, 290], fps: 29.8 },
+          metadata: analysisMetadata ?? { bbox: [240, 180, 360, 290], fps: 29.8 },
+          ...(evidenceImage ? { evidence_image: evidenceImage } : {}),
         }),
       });
       if (res.ok) {

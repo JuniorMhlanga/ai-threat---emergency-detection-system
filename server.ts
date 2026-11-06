@@ -11,6 +11,13 @@ import { WebSocketServer, WebSocket } from "ws";
 import { createServer as createViteServer } from "vite";
 import twilio from "twilio";
 import { canAccess, ROLE_PERMISSIONS } from "./auth.js";
+import {
+  createSmtpTransport,
+  getSmtpConfigurationError,
+  isValidEmailAddress,
+  readSmtpSettings,
+  sendIncidentEmail,
+} from "./email.js";
 
 declare global {
   namespace Express {
@@ -52,6 +59,9 @@ const GENAI_SERVICE_TOKEN = process.env.GENAI_SERVICE_TOKEN || "";
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
 const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
 const TWILIO_STATUS_CALLBACK_URL = process.env.TWILIO_STATUS_CALLBACK_URL;
+const SMTP_SETTINGS = readSmtpSettings(process.env);
+const SMTP_CONFIGURATION_ERROR = getSmtpConfigurationError(SMTP_SETTINGS);
+const SMTP_TRANSPORT = SMTP_CONFIGURATION_ERROR ? null : createSmtpTransport(SMTP_SETTINGS);
 const MAX_REVIEW_UPLOAD_BYTES = 14 * 1024 * 1024;
 const MAX_WEBHOOK_EVIDENCE_BYTES = 20 * 1024 * 1024;
 const DB_HOST = process.env.DB_HOST || process.env.PGHOST;
@@ -79,6 +89,8 @@ const pool = DB_ENABLED ? new Pool({
     ? { ssl: { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false" } }
     : {}),
 }) : null;
+const SESSION_TTL_SECONDS = 8 * 60 * 60;
+const activeSessions = new Map<string, number>();
 if (IS_PRODUCTION && !pool) {
   throw new Error("PostgreSQL must be configured in production; in-memory demo accounts are development-only.");
 }
@@ -91,6 +103,11 @@ if (pool) {
 app.use(cors());
 app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: true, limit: "25mb" }));
+app.use("/api", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+  next();
+});
 
 app.use((err: any, req: any, res: any, next: any) => {
   console.error("[Server Error]", err);
@@ -158,7 +175,7 @@ interface Alert {
   error_message?: string;
 }
 
-type OutboundAlertChannel = "SMS" | "WhatsApp";
+type OutboundAlertChannel = "SMS" | "WhatsApp" | "Email";
 
 interface OutboundAlert extends Alert {
   notification_channel: OutboundAlertChannel;
@@ -246,6 +263,16 @@ async function ensureDatabaseReady() {
         details TEXT,
         timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
+
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        id VARCHAR(64) PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        revoked_at TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE INDEX IF NOT EXISTS auth_sessions_user_id_idx ON auth_sessions(user_id);
     `);
 
   await pool.query(`
@@ -348,11 +375,77 @@ async function ensureDatabaseReady() {
   return true;
 }
 
-function getToken(user: User) {
-  return jwt.sign({ id: user.id, username: user.username, role_id: user.role_id }, JWT_SECRET, { expiresIn: '8h' });
+function getToken(user: User, sessionId: string) {
+  return jwt.sign(
+    { id: user.id, username: user.username, role_id: user.role_id },
+    JWT_SECRET,
+    { expiresIn: SESSION_TTL_SECONDS, jwtid: sessionId }
+  );
 }
 
-function requireAuth(req: any, res: any, next: any) {
+type SessionClaims = {
+  id: number;
+  username: string;
+  role_id: number;
+  jti: string;
+};
+
+async function isActiveSession(sessionId: string, userId: number) {
+  if (pool) {
+    const result = await pool.query(
+      `SELECT 1 FROM auth_sessions
+       WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > CURRENT_TIMESTAMP`,
+      [sessionId, userId]
+    );
+    return result.rowCount === 1;
+  }
+
+  const expiresAt = activeSessions.get(sessionId);
+  if (!expiresAt || expiresAt <= Date.now()) {
+    activeSessions.delete(sessionId);
+    return false;
+  }
+  return true;
+}
+
+async function revokeSession(sessionId: string, userId: number) {
+  if (pool) {
+    const result = await pool.query(
+      `UPDATE auth_sessions SET revoked_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+      [sessionId, userId]
+    );
+    return result.rowCount === 1;
+  }
+
+  return activeSessions.delete(sessionId);
+}
+
+async function createSession(user: User) {
+  const sessionId = randomBytes(32).toString("hex");
+  const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000);
+  if (pool) {
+    await pool.query(
+      "INSERT INTO auth_sessions (id, user_id, expires_at) VALUES ($1, $2, $3)",
+      [sessionId, user.id, expiresAt]
+    );
+  } else {
+    activeSessions.set(sessionId, expiresAt.getTime());
+  }
+  return getToken(user, sessionId);
+}
+
+function getVerifiedSession(token: string) {
+  const decoded = jwt.verify(token, JWT_SECRET) as SessionClaims;
+  if (!decoded.jti || !Number.isInteger(decoded.id)) {
+    const error = new Error("Token does not contain a valid session");
+    error.name = "InvalidSessionTokenError";
+    throw error;
+  }
+  return decoded;
+}
+
+async function requireAuth(req: any, res: any, next: any) {
   const authHeader = req.headers.authorization || "";
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
 
@@ -361,11 +454,22 @@ function requireAuth(req: any, res: any, next: any) {
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { id: number; username: string; role_id: number };
+    const decoded = getVerifiedSession(token);
+    if (!await isActiveSession(decoded.jti, decoded.id)) {
+      return res.status(401).json({ error: "Session has expired or been revoked" });
+    }
     req.user = decoded;
-    next();
+    return next();
   } catch (error) {
-    return res.status(401).json({ error: 'Invalid or expired token' });
+    if (error && typeof error === "object" && "name" in error && error.name === "TokenExpiredError") {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+    if (error && typeof error === "object" && "name" in error &&
+      (error.name === "JsonWebTokenError" || error.name === "InvalidSessionTokenError")) {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+    console.error("[Session Error] Could not validate the authenticated session", error);
+    return res.status(500).json({ error: "Unable to validate the authenticated session" });
   }
 }
 
@@ -383,7 +487,7 @@ function requirePermission(permission: 'dashboard' | 'cameras' | 'incidents' | '
   };
 }
 
-function requireWebhookAuth(req: any, res: any, next: any) {
+async function requireWebhookAuth(req: any, res: any, next: any) {
   const authHeader = (req.headers.authorization || "").toString();
   const secretHeader = Array.isArray(req.headers["x-webhook-secret"]) ? req.headers["x-webhook-secret"][0] : req.headers["x-webhook-secret"];
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
@@ -395,14 +499,23 @@ function requireWebhookAuth(req: any, res: any, next: any) {
 
   if (authHeader) {
     try {
-      const decoded = jwt.verify(authHeader.startsWith('Bearer ') ? authHeader.slice(7) : authHeader, JWT_SECRET) as { id: number; username: string; role_id: number };
+      const decoded = getVerifiedSession(authHeader.startsWith('Bearer ') ? authHeader.slice(7) : authHeader);
+      if (!await isActiveSession(decoded.jti, decoded.id)) {
+        return res.status(401).json({ error: "Session has expired or been revoked" });
+      }
       req.user = decoded;
       if (canAccess(decoded.role_id, 'ai_lab')) {
         return next();
       }
       return res.status(403).json({ error: 'You do not have permission to perform this action' });
     } catch (error) {
-      return res.status(401).json({ error: 'Webhook authentication failed' });
+      if (error && typeof error === "object" && "name" in error &&
+        (error.name === "TokenExpiredError" || error.name === "JsonWebTokenError" ||
+          error.name === "InvalidSessionTokenError")) {
+        return res.status(401).json({ error: 'Webhook authentication failed' });
+      }
+      console.error("[Session Error] Could not validate webhook session", error);
+      return res.status(500).json({ error: "Unable to validate webhook session" });
     }
   }
 
@@ -489,7 +602,7 @@ function prepareOutboundAlerts(): OutboundAlert[] {
     },
   ];
 
-  return channels.flatMap(({ channel, recipients, sender, senderIsValid }) => {
+  const notificationAlerts = channels.flatMap(({ channel, recipients, sender, senderIsValid }) => {
     const configuredRecipients = recipients.split(",").map(value => value.trim()).filter(Boolean);
     if (configuredRecipients.length === 0) {
       return [{
@@ -531,6 +644,35 @@ function prepareOutboundAlerts(): OutboundAlert[] {
       };
     });
   });
+
+  const configuredEmailRecipients = SMTP_SETTINGS.recipients;
+  const emailRecipients = configuredEmailRecipients.length > 0 ? configuredEmailRecipients : [""];
+  const emailAlerts = emailRecipients.map(recipient => {
+    let error_message: string | undefined;
+    if (!recipient) {
+      error_message = "No Email recipients configured";
+    } else if (!isValidEmailAddress(recipient)) {
+      error_message = "Email recipient must be a valid email address";
+    } else if (SMTP_CONFIGURATION_ERROR) {
+      error_message = SMTP_CONFIGURATION_ERROR;
+    }
+
+    if (error_message) {
+      console.error(`[Alert Error] Email alert is not configured: ${error_message}`);
+    }
+
+    return {
+      id: 0,
+      incident_id: 0,
+      notification_channel: "Email" as const,
+      delivery_time: new Date().toISOString(),
+      status: error_message ? "failed" as const : "queued" as const,
+      error_message,
+      ...(!error_message ? { recipient } : {}),
+    };
+  });
+
+  return [...notificationAlerts, ...emailAlerts];
 }
 
 function mapTwilioStatus(status: string): Alert["status"] {
@@ -554,40 +696,58 @@ async function sendOutboundAlert(alert: OutboundAlert, incident: Incident, camer
   if (alert.status !== "queued" || !alert.recipient) return;
 
   try {
-    const client = twilio(TWILIO_ACCOUNT_SID!, TWILIO_AUTH_TOKEN!);
-    const statusCallback = TWILIO_STATUS_CALLBACK_URL
-      ? { statusCallback: TWILIO_STATUS_CALLBACK_URL }
-      : {};
-    const message = alert.notification_channel === "SMS"
-      ? await client.messages.create({
-          from: process.env.TWILIO_PHONE_NUMBER!,
-          to: alert.recipient,
-          body: `Security alert: ${incident.incident_type} (${incident.severity}) at ${camera.location}. Incident #${incident.id}. Review the security dashboard and follow response procedures.`,
-          ...statusCallback,
-        })
-      : await client.messages.create({
-          from: process.env.TWILIO_WHATSAPP_FROM!,
-          to: `whatsapp:${alert.recipient}`,
-          contentSid: process.env.TWILIO_WHATSAPP_CONTENT_SID!,
-          contentVariables: JSON.stringify({
-            "1": incident.incident_type,
-            "2": incident.severity,
-            "3": camera.location,
-            "4": incident.timestamp,
-            "5": String(incident.id),
-          }),
-          ...statusCallback,
-        });
+    if (alert.notification_channel === "Email") {
+      if (!SMTP_TRANSPORT) {
+        throw new Error(SMTP_CONFIGURATION_ERROR || "SMTP is not configured");
+      }
+      await sendIncidentEmail(SMTP_TRANSPORT, SMTP_SETTINGS.from, alert.recipient, incident, camera);
+      alert.status = "sent";
+    } else {
+      const client = twilio(TWILIO_ACCOUNT_SID!, TWILIO_AUTH_TOKEN!);
+      const statusCallback = TWILIO_STATUS_CALLBACK_URL
+        ? { statusCallback: TWILIO_STATUS_CALLBACK_URL }
+        : {};
+      const message = alert.notification_channel === "SMS"
+        ? await client.messages.create({
+            from: process.env.TWILIO_PHONE_NUMBER!,
+            to: alert.recipient,
+            body: `Security alert: ${incident.incident_type} (${incident.severity}) at ${camera.location}. Incident #${incident.id}. Review the security dashboard and follow response procedures.`,
+            ...statusCallback,
+          })
+        : await client.messages.create({
+            from: process.env.TWILIO_WHATSAPP_FROM!,
+            to: `whatsapp:${alert.recipient}`,
+            contentSid: process.env.TWILIO_WHATSAPP_CONTENT_SID!,
+            contentVariables: JSON.stringify({
+              "1": incident.incident_type,
+              "2": incident.severity,
+              "3": camera.location,
+              "4": incident.timestamp,
+              "5": String(incident.id),
+            }),
+            ...statusCallback,
+          });
 
-    alert.provider_message_sid = message.sid;
-    alert.status = mapTwilioStatus(message.status);
+      alert.provider_message_sid = message.sid;
+      alert.status = mapTwilioStatus(message.status);
+    }
     alert.delivery_time = new Date().toISOString();
   } catch (error) {
     alert.status = "failed";
-    alert.error_message = formatTwilioError(error);
+    alert.error_message = alert.notification_channel === "Email"
+      ? formatSmtpError(error)
+      : formatTwilioError(error);
     console.error(`[Alert Error] ${alert.notification_channel} delivery failed: ${alert.error_message}`);
   } finally {
     delete alert.recipient;
+  }
+
+  function formatSmtpError(error: unknown) {
+    if (error && typeof error === "object" && "message" in error && typeof error.message === "string") {
+      const code = "code" in error && typeof error.code === "string" ? ` (${error.code})` : "";
+      return `${error.message}${code}`;
+    }
+    return "SMTP could not send the email";
   }
 }
 
@@ -639,6 +799,17 @@ function broadcastWebSocketMessage(event: string, payload: any) {
 }
 
 const authenticatedWebSocketClients = new WeakSet<WebSocket>();
+const webSocketSessionIds = new WeakMap<WebSocket, string>();
+const webSocketsBySession = new Map<string, Set<WebSocket>>();
+
+function closeSessionWebSockets(sessionId: string) {
+  const sockets = webSocketsBySession.get(sessionId);
+  if (!sockets) return;
+  for (const socket of sockets) {
+    socket.close(1008, "Session revoked");
+  }
+  webSocketsBySession.delete(sessionId);
+}
 
 wss.on("connection", (ws) => {
   const authenticationTimeout = setTimeout(() => {
@@ -647,7 +818,7 @@ wss.on("connection", (ws) => {
     }
   }, 5000);
 
-  ws.on("message", (data) => {
+  ws.on("message", async (data) => {
     let parsed: any;
     try {
       parsed = JSON.parse(data.toString());
@@ -663,12 +834,20 @@ wss.on("connection", (ws) => {
       }
 
       try {
-        const decoded = jwt.verify(parsed.token, JWT_SECRET) as { id: number; username: string; role_id: number };
+        const decoded = getVerifiedSession(parsed.token);
+        if (!await isActiveSession(decoded.jti, decoded.id)) {
+          ws.close(1008, "Session expired or revoked");
+          return;
+        }
         if (!canAccess(decoded.role_id, "dashboard")) {
           ws.close(1008, "Access denied");
           return;
         }
         authenticatedWebSocketClients.add(ws);
+        webSocketSessionIds.set(ws, decoded.jti);
+        const sessionSockets = webSocketsBySession.get(decoded.jti) || new Set<WebSocket>();
+        sessionSockets.add(ws);
+        webSocketsBySession.set(decoded.jti, sessionSockets);
         clearTimeout(authenticationTimeout);
         console.log("[WebSocket] Authenticated client connected to live threat stream.");
         ws.send(JSON.stringify({
@@ -680,6 +859,10 @@ wss.on("connection", (ws) => {
           }
         }));
       } catch (error) {
+        if (error && typeof error === "object" && "name" in error &&
+          error.name !== "TokenExpiredError" && error.name !== "JsonWebTokenError") {
+          console.error("[WebSocket Error] Could not validate authenticated session", error);
+        }
         ws.close(1008, "Authentication failed");
       }
       return;
@@ -690,7 +873,14 @@ wss.on("connection", (ws) => {
     }
   });
 
-  ws.on("close", () => clearTimeout(authenticationTimeout));
+  ws.on("close", () => {
+    clearTimeout(authenticationTimeout);
+    const sessionId = webSocketSessionIds.get(ws);
+    if (!sessionId) return;
+    const sessionSockets = webSocketsBySession.get(sessionId);
+    sessionSockets?.delete(ws);
+    if (sessionSockets?.size === 0) webSocketsBySession.delete(sessionId);
+  });
 });
 
 // =============================================================================
@@ -754,8 +944,16 @@ app.post("/api/auth/login", async (req, res) => {
     return res.status(500).json({ error: "Unable to record login in the configured database" });
   }
 
+  let token: string;
+  try {
+    token = await createSession(existingUser);
+  } catch (error) {
+    console.error("[Session Error] Could not create authenticated session", error);
+    return res.status(500).json({ error: "Unable to create authenticated session" });
+  }
+
   res.json({
-    token: getToken({ ...existingUser, role_name: roleName }),
+    token,
     user: {
       id: existingUser.id,
       username: existingUser.username,
@@ -763,6 +961,21 @@ app.post("/api/auth/login", async (req, res) => {
       role_name: roleName,
     },
   });
+});
+
+app.post("/api/auth/logout", requireAuth, async (req, res) => {
+  try {
+    const sessionId = (req as any).user.jti as string;
+    const revoked = await revokeSession(sessionId, (req as any).user.id);
+    if (!revoked) {
+      return res.status(401).json({ error: "Session has already expired or been revoked" });
+    }
+    closeSessionWebSockets(sessionId);
+    return res.status(204).end();
+  } catch (error) {
+    console.error("[Session Error] Could not revoke authenticated session", error);
+    return res.status(500).json({ error: "Unable to revoke authenticated session" });
+  }
 });
 
 // 2. Camera Management
@@ -1605,6 +1818,7 @@ async function startServer() {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
     app.get("*", (req, res) => {
+      res.setHeader("Cache-Control", "no-store");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

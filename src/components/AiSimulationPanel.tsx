@@ -14,10 +14,91 @@ import {
 
 interface AiSimulationPanelProps {
   accessToken: string;
-  onTriggerWebhook: (cameraId: number, incidentType: 'Weapon Detected' | 'Fall/Collapse', confidence: number) => Promise<void>;
+  onTriggerWebhook: (
+    cameraId: number,
+    incidentType: 'Weapon Detected' | 'Fall/Collapse',
+    confidence: number,
+    evidenceImage?: string,
+    analysisMetadata?: Record<string, unknown>,
+  ) => Promise<void>;
 }
 
 const MAX_UPLOAD_SIZE_BYTES = 14 * 1024 * 1024;
+const MAX_EVIDENCE_FRAME_DIMENSION = 1920;
+
+const captureVideoEvidence = (videoDataUrl: string): Promise<string> => new Promise((resolve, reject) => {
+  const video = document.createElement('video');
+  video.preload = 'auto';
+  video.muted = true;
+  video.playsInline = true;
+
+  let settled = false;
+  let targetTime: number | null = null;
+  const finish = (error?: Error, evidenceImage?: string) => {
+    if (settled) return;
+    settled = true;
+    window.clearTimeout(timeoutId);
+    video.removeEventListener('loadedmetadata', onLoadedMetadata);
+    video.removeEventListener('loadeddata', captureFrame);
+    video.removeEventListener('seeked', captureFrame);
+    video.removeEventListener('error', onVideoError);
+    video.removeAttribute('src');
+    video.load();
+
+    if (error) reject(error);
+    else if (evidenceImage) resolve(evidenceImage);
+    else reject(new Error('Could not capture an evidence frame from the uploaded video.'));
+  };
+
+  const captureFrame = () => {
+    if (targetTime === null || Math.abs(video.currentTime - targetTime) > 0.05) return;
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight) return;
+
+    try {
+      const scale = Math.min(1, MAX_EVIDENCE_FRAME_DIMENSION / Math.max(video.videoWidth, video.videoHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
+      const context = canvas.getContext('2d');
+      if (!context) {
+        finish(new Error('Could not prepare the uploaded video frame for evidence.'));
+        return;
+      }
+
+      context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      finish(undefined, canvas.toDataURL('image/jpeg', 0.85));
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error('Could not capture an evidence frame from the uploaded video.'));
+    }
+  };
+
+  const onLoadedMetadata = () => {
+    targetTime = Number.isFinite(video.duration) && video.duration > 0
+      ? Math.min(video.duration / 2, Math.max(video.duration - 0.05, 0))
+      : 0;
+
+    try {
+      video.currentTime = targetTime;
+      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && Math.abs(video.currentTime - targetTime) <= 0.05) {
+        captureFrame();
+      }
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error('Could not seek to an evidence frame in the uploaded video.'));
+    }
+  };
+  const onVideoError = () => finish(new Error('The uploaded video could not be decoded to capture evidence.'));
+  const timeoutId = window.setTimeout(
+    () => finish(new Error('Timed out while capturing an evidence frame from the uploaded video.')),
+    15000,
+  );
+
+  video.addEventListener('loadedmetadata', onLoadedMetadata);
+  video.addEventListener('loadeddata', captureFrame);
+  video.addEventListener('seeked', captureFrame);
+  video.addEventListener('error', onVideoError);
+  video.src = videoDataUrl;
+  video.load();
+});
 
 export const AiSimulationPanel: React.FC<AiSimulationPanelProps> = ({ accessToken, onTriggerWebhook }) => {
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
@@ -114,7 +195,16 @@ export const AiSimulationPanel: React.FC<AiSimulationPanelProps> = ({ accessToke
 
       if (data.threat_detected && ['Weapon Detected', 'Fall/Collapse'].includes(data.incident_type)) {
         try {
-          await onTriggerWebhook(selectedCameraId, data.incident_type, data.confidence_score);
+          const evidenceImage = selectedImage || (selectedVideo ? await captureVideoEvidence(selectedVideo) : undefined);
+          if (!evidenceImage) {
+            throw new Error('The review found a threat, but no evidence image was available. Please retry with a supported image or video.');
+          }
+
+          await onTriggerWebhook(selectedCameraId, data.incident_type, data.confidence_score, evidenceImage, {
+            source: selectedImage ? 'review_lab_image' : 'review_lab_video',
+            bounding_boxes: Array.isArray(data.bounding_boxes) ? data.bounding_boxes : [],
+            frames_analyzed: data.frames_analyzed,
+          });
         } catch (error) {
           setIncidentSaveError(error instanceof Error ? error.message : 'The detection was analyzed but could not be saved as an incident.');
         }
