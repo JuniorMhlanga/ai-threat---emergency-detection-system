@@ -9,7 +9,8 @@ import { AiSimulationPanel } from './components/AiSimulationPanel';
 import { AuditLogView } from './components/AuditLogView';
 import { User, Camera, Incident, AuditLog, DashboardSummary } from './types';
 import { canAccess } from '../auth.js';
-import { ShieldAlert } from 'lucide-react';
+import { FileDown, Printer, ShieldAlert } from 'lucide-react';
+import { createIncidentReportCsv, createIncidentReportHtml } from './reportExport';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -26,6 +27,7 @@ export default function App() {
   const [selectedIncident, setSelectedIncident] = useState<Incident | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [emergencyAlertMsg, setEmergencyAlertMsg] = useState<string | null>(null);
+  const [reportExportError, setReportExportError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const inactivityTimeoutRef = useRef<number | null>(null);
@@ -433,6 +435,53 @@ export default function App() {
     },
   ];
 
+  const exportReportCsv = () => {
+    try {
+      const generatedAt = new Date().toLocaleString();
+      const csv = createIncidentReportCsv(adminReportSummary, adminReportRows, dispatchReportRows, generatedAt);
+      const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `incident-security-report-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setReportExportError(null);
+    } catch (error) {
+      console.error('Failed to export incident report as CSV:', error);
+      setReportExportError('Could not create the CSV report. Please try again.');
+    }
+  };
+
+  const exportReportPdf = () => {
+    try {
+      const printWindow = window.open('', '_blank');
+      if (!printWindow) {
+        setReportExportError('Allow pop-ups for this site to print or save the PDF report.');
+        return;
+      }
+
+      const generatedAt = new Date().toLocaleString();
+      printWindow.document.open();
+      printWindow.document.write(createIncidentReportHtml(
+        adminReportSummary,
+        adminReportRows,
+        dispatchReportRows,
+        generatedAt,
+      ));
+      printWindow.document.close();
+      printWindow.focus();
+      window.setTimeout(() => {
+        if (!printWindow.closed) printWindow.print();
+      }, 250);
+      setReportExportError(null);
+    } catch (error) {
+      console.error('Failed to prepare incident report for printing:', error);
+      setReportExportError('Could not prepare the PDF report. Please try again.');
+    }
+  };
+
   const renderRoleDashboard = () => {
     if (!currentUser) return null;
 
@@ -654,15 +703,36 @@ export default function App() {
         </div>
 
         <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 shadow-lg shadow-slate-950/20">
-          <div className="mb-4 flex items-center justify-between gap-3">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-bold text-slate-200">Incident Security Report</h3>
-              <p className="text-xs text-slate-400">Assigned coverage and dispatch accountability across current incident activity.</p>
+              <p className="text-xs text-slate-400">Incident history, summary metrics, and dispatch accountability.</p>
             </div>
-            <span className="rounded-full border border-slate-700 bg-slate-950/80 px-2.5 py-1 text-[10px] uppercase tracking-[0.2em] text-slate-300">
-              {adminReportRows.length} incidents
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full border border-slate-700 bg-slate-950/80 px-2.5 py-1 text-[10px] uppercase tracking-[0.2em] text-slate-300">
+                {adminReportRows.length} incidents
+              </span>
+              <button
+                type="button"
+                onClick={exportReportCsv}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 hover:border-slate-500"
+              >
+                <FileDown className="h-4 w-4" aria-hidden="true" />
+                Export CSV
+              </button>
+              <button
+                type="button"
+                onClick={exportReportPdf}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-200 hover:border-slate-500"
+              >
+                <Printer className="h-4 w-4" aria-hidden="true" />
+                Export PDF
+              </button>
+            </div>
           </div>
+          {reportExportError && (
+            <p role="alert" className="mb-3 text-xs text-red-300">{reportExportError}</p>
+          )}
 
           <div className="overflow-x-auto">
             <table className="min-w-full text-left text-xs text-slate-300">

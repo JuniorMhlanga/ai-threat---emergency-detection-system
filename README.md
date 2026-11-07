@@ -11,6 +11,7 @@ Core Capabilities
 - Incident management: Detection webhook events can be stored in PostgreSQL (or temporary in-memory mode), reviewed, acknowledged, and resolved as false alarms or incidents. Manual test detections are simulations, not AI predictions.
 - Live dashboard updates: The backend broadcasts incident and camera events over WebSockets after validating the user's dashboard permission.
 - Evidence and audit: Detection payloads may include an evidence frame. Incident actions and selected system events are recorded in the audit log.
+- Reporting: The administrator incident report can be downloaded as CSV or opened in the browser print dialog to print or save as PDF.
 - Notifications: SMS and WhatsApp sending require valid Twilio configuration and recipients. Email alerts use the configured SMTP relay.
 - Dispatch: The dashboard dispatch controls currently show a simulated action; they do not contact responders or persist a dispatch through a backend endpoint.
 
@@ -247,6 +248,7 @@ Incident Handling
 
 Monitoring & Reporting
 - `GET /api/dashboard/summary`: Retrieves operational metrics and system health overview.
+- The administrator incident report includes a CSV download and a print-ready PDF flow; use the browser's print dialog to save the report as a PDF.
 - `POST /api/ai/analyze-frame`: Performs a review of uploaded footage or frame content for additional assessment.
 
 ---
