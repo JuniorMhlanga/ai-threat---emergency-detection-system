@@ -11,9 +11,11 @@ import {
   Crosshair,
   Loader2
 } from 'lucide-react';
+import { Camera } from '../types';
 
 interface AiSimulationPanelProps {
   accessToken: string;
+  cameras: Camera[];
   onTriggerWebhook: (
     cameraId: number,
     incidentType: 'Weapon Detected' | 'Fall/Collapse',
@@ -100,15 +102,23 @@ const captureVideoEvidence = (videoDataUrl: string): Promise<string> => new Prom
   video.load();
 });
 
-export const AiSimulationPanel: React.FC<AiSimulationPanelProps> = ({ accessToken, onTriggerWebhook }) => {
+export const AiSimulationPanel: React.FC<AiSimulationPanelProps> = ({ accessToken, cameras, onTriggerWebhook }) => {
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [selectedVideo, setSelectedVideo] = useState<string | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [aiResult, setAiResult] = useState<any>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [incidentSaveError, setIncidentSaveError] = useState<string | null>(null);
-  const [selectedCameraId, setSelectedCameraId] = useState(1);
+  const [selectedCameraId, setSelectedCameraId] = useState(cameras[0]?.id ?? 0);
   const [customPrompt, setCustomPrompt] = useState('');
+
+  React.useEffect(() => {
+    if (cameras.length === 0) {
+      setSelectedCameraId(0);
+    } else if (!cameras.some((camera) => camera.id === selectedCameraId)) {
+      setSelectedCameraId(cameras[0].id);
+    }
+  }, [cameras, selectedCameraId]);
 
   // Handle file drop or selection
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -161,7 +171,7 @@ export const AiSimulationPanel: React.FC<AiSimulationPanelProps> = ({ accessToke
 
   // Run a security review against the uploaded frame or video
   const runSecurityReviewAnalysis = async () => {
-    if (!selectedImage && !selectedVideo) return;
+    if ((!selectedImage && !selectedVideo) || !selectedCameraId) return;
 
     setAnalyzing(true);
     setIncidentSaveError(null);
@@ -296,23 +306,26 @@ export const AiSimulationPanel: React.FC<AiSimulationPanelProps> = ({ accessToke
           <div className="flex items-center space-x-3">
             <label className="text-xs text-slate-400 font-medium">Assign Camera:</label>
             <select
+              disabled={cameras.length === 0}
               value={selectedCameraId}
               onChange={(e) => setSelectedCameraId(parseInt(e.target.value, 10))}
               className="bg-slate-950 border border-slate-800 text-xs text-slate-200 rounded-lg px-3 py-1.5 focus:outline-none"
             >
-              <option value={1}>Camera 1: Main Entrance Lobby</option>
-              <option value={2}>Camera 2: West Parking Structure</option>
-              <option value={3}>Camera 3: Server Room Corridor</option>
-              <option value={4}>Camera 4: Executive Elevators</option>
+              {cameras.map((camera) => (
+                <option key={camera.id} value={camera.id}>
+                  Camera {camera.id}: {camera.location}
+                </option>
+              ))}
             </select>
+            {cameras.length === 0 && <span className="text-[10px] text-amber-300">No configured cameras are available.</span>}
           </div>
 
           {/* Run Security Review Button */}
           <button
             onClick={runSecurityReviewAnalysis}
-            disabled={(!selectedImage && !selectedVideo) || analyzing}
+            disabled={(!selectedImage && !selectedVideo) || analyzing || !selectedCameraId}
             className={`w-full py-2.5 rounded-xl text-xs font-bold flex items-center justify-center space-x-2 transition-all shadow-lg ${
-              (!selectedImage && !selectedVideo) || analyzing
+              (!selectedImage && !selectedVideo) || analyzing || !selectedCameraId
                 ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
                 : 'bg-purple-600 hover:bg-purple-500 text-white shadow-purple-900/30'
             }`}
@@ -424,25 +437,29 @@ export const AiSimulationPanel: React.FC<AiSimulationPanelProps> = ({ accessToke
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
           <button
-            onClick={() => void triggerSimulation(1, 'Weapon Detected', 0.945)}
-            className="p-3 bg-red-950/60 hover:bg-red-900/80 border border-red-800/80 rounded-xl text-left transition-all group"
+            type="button"
+            disabled={!selectedCameraId}
+            onClick={() => void triggerSimulation(selectedCameraId, 'Weapon Detected', 0.945)}
+            className="p-3 bg-red-950/60 hover:bg-red-900/80 border border-red-800/80 rounded-xl text-left transition-all group disabled:cursor-not-allowed disabled:opacity-50"
           >
             <div className="flex items-center justify-between text-xs font-bold text-red-300">
-              <span>Trigger YOLOv8 Handgun Webhook (Cam 1)</span>
+              <span>Trigger simulated weapon webhook (Cam {selectedCameraId || '—'})</span>
               <Sparkles className="w-4 h-4 text-red-400 group-hover:scale-110 transition-transform" />
             </div>
-            <p className="text-[10px] text-red-400/80 mt-1">Dispatches Handgun detection payload with 94.5% confidence score.</p>
+            <p className="text-[10px] text-red-400/80 mt-1">Creates a simulated weapon event with 94.5% confidence. This is not a model prediction.</p>
           </button>
 
           <button
-            onClick={() => void triggerSimulation(2, 'Fall/Collapse', 0.882)}
-            className="p-3 bg-amber-950/60 hover:bg-amber-900/80 border border-amber-800/80 rounded-xl text-left transition-all group"
+            type="button"
+            disabled={!selectedCameraId}
+            onClick={() => void triggerSimulation(selectedCameraId, 'Fall/Collapse', 0.882)}
+            className="p-3 bg-amber-950/60 hover:bg-amber-900/80 border border-amber-800/80 rounded-xl text-left transition-all group disabled:cursor-not-allowed disabled:opacity-50"
           >
             <div className="flex items-center justify-between text-xs font-bold text-amber-300">
-              <span>Trigger PoseNet Fall/Collapse Webhook (Cam 2)</span>
+              <span>Trigger simulated fall webhook (Cam {selectedCameraId || '—'})</span>
               <Sparkles className="w-4 h-4 text-amber-400 group-hover:scale-110 transition-transform" />
             </div>
-            <p className="text-[10px] text-amber-400/80 mt-1">Dispatches Fall/Collapse detection payload with 88.2% confidence score.</p>
+            <p className="text-[10px] text-amber-400/80 mt-1">Creates a simulated fall event with 88.2% confidence. This is not a model prediction.</p>
           </button>
         </div>
       </div>

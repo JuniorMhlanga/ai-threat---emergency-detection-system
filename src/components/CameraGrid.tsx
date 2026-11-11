@@ -16,7 +16,7 @@ import { Camera, Incident } from '../types';
 interface CameraGridProps {
   cameras: Camera[];
   recentIncidents: Incident[];
-  onSimulateDetection: (cameraId: number, type: 'Weapon Detected' | 'Fall/Collapse') => void;
+  onSimulateDetection?: (cameraId: number, type: 'Weapon Detected' | 'Fall/Collapse') => void;
   onOpenCameraModal?: (camera: Camera) => void;
 }
 
@@ -310,7 +310,8 @@ export const CameraGrid: React.FC<CameraGridProps> = ({
               {currentCamera.stream_url}
             </span>
 
-            <div className="flex items-center space-x-1.5">
+            {onSimulateDetection && (
+              <div className="flex items-center space-x-1.5">
               <button
                 onClick={() => onSimulateDetection(currentCamera.id, 'Weapon Detected')}
                 className="bg-red-950 hover:bg-red-900 border border-red-800/60 text-red-300 hover:text-white px-2 py-1 rounded text-[10px] font-medium transition-all flex items-center space-x-1"
@@ -328,7 +329,8 @@ export const CameraGrid: React.FC<CameraGridProps> = ({
                 <Sparkles className="w-3 h-3 text-amber-400" />
                 <span>Test Fall</span>
               </button>
-            </div>
+              </div>
+            )}
           </div>
         </div>
       </div>

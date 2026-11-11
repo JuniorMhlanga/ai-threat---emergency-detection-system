@@ -68,6 +68,25 @@ export interface AuditLog {
   timestamp: string;
 }
 
+export type ResponderType = 'Police' | 'Ambulance';
+export type DispatchStatus = 'requested' | 'assigned' | 'en_route' | 'completed' | 'cancelled';
+
+export interface DispatchRequest {
+  id: number;
+  incident_id: number | null;
+  incident_type: string | null;
+  camera_location: string | null;
+  responder_type: ResponderType;
+  status: DispatchStatus;
+  requested_by: number;
+  requester_username: string;
+  handled_by: number | null;
+  handler_username: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface DashboardSummary {
   total_incidents: number;
   unacknowledged_incidents: number;

@@ -13,7 +13,7 @@ Core Capabilities
 - Evidence and audit: Detection payloads may include an evidence frame. Incident actions and selected system events are recorded in the audit log.
 - Reporting: The administrator incident report can be downloaded as CSV or opened in the browser print dialog to print or save as PDF.
 - Notifications: SMS and WhatsApp sending require valid Twilio configuration and recipients. Email alerts use the configured SMTP relay.
-- Dispatch: The dashboard dispatch controls currently show a simulated action; they do not contact responders or persist a dispatch through a backend endpoint.
+- Dispatch: Security officers and admins can create Police or Ambulance requests against an incident. Fall/collapse incidents default to Ambulance; weapon incidents default to Police. Requests persist in the dispatch queue and audit log, and dispatchers receive live in-app notifications and can update request status. This prototype does not contact real emergency services.
 
 ---
 
@@ -23,7 +23,7 @@ Operational Architecture
 2. Detection event: Weapon detections use supported weapon labels from the configured model; fall detections use a pose-based heuristic. The AI Lab and camera test buttons can also create simulated detections.
 3. Incident recording: The backend validates the camera reference and stores incident, detection, evidence, and alert records in PostgreSQL when configured.
 4. Dashboard update: WebSockets notify connected dashboards of new incidents and status changes.
-5. Operator review: Authorized users can acknowledge and resolve incidents. Dispatch controls are currently simulated, and external notifications work only when their providers are configured.
+5. Operator review: Authorized users can acknowledge and resolve incidents. Dispatch requests are saved to PostgreSQL, broadcast to dispatcher dashboards, and tracked through assignment, en-route, and completion. No external responder is contacted by this prototype.
 
 ---
 
@@ -188,6 +188,8 @@ Start the backend in one PowerShell window using `npm run dev`. In a second wind
 
 Set `AI_SOURCE` and `CAMERA_ID` in `.env`. For a network camera, set `AI_SOURCE` to its RTSP URL; for a local Python run, it can be a camera index or local video path. In Docker Compose, use a reachable RTSP URL; a camera index such as `0` refers to a camera inside the container, not the Windows host. `CAMERA_ID` must match an existing camera record in the database. You can override `AI_SOURCE` with `--source`.
 
+The browser's `laptop://default` preview does not send its webcam frames to the Python engine. For webcam inference on Windows, run the engine directly on the host with `AI_SOURCE=0` and a matching `CAMERA_ID`, then grant camera permission to the Python process. Verify that the feed opens and frames are processed in the engine logs before checking incidents in the dashboard.
+
 The supplied `models/model.pt` checkpoint contains the weapon classes `pistol`, `rifle`, and `shotgun`. The engine tries Ultralytics first and the pinned YOLOv5 7.0.14 compatibility loader as a fallback. However, the checkpoint references a custom `models.common.MP` class that is absent from that loader, so the current bundled checkpoint does not load and weapon detection remains disabled. Obtain the exact trusted model architecture/code used to create the checkpoint, or export/retrain the weights in a format supported by the installed Ultralytics version; do not add a guessed compatibility class. Local runs select `models/model.pt` by default; Compose mounts it at `/models/model.pt`. Run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model` after replacing/fixing the checkpoint to confirm that it loads, exposes supported weapon labels, and completes a test-frame inference. PyTorch `.pt` checkpoints can contain executable Python objects, so load only trusted files.
 
 The bundled `ai_engine/yolov8n.pt` is a separate general COCO model, not weapon-trained weights. The detector only emits alerts for labels `firearm`, `gun`, `handgun`, `knife`, `pistol`, `rifle`, `shotgun`, or `weapon`; generic object classes are not treated as weapon detections. If loading fails, check the startup log for the Ultralytics and YOLOv5 loader errors.
@@ -246,6 +248,12 @@ Incident Handling
 - `PATCH /api/incidents/:id/acknowledge`: Marks an incident as acknowledged by operational staff.
 - `PATCH /api/incidents/:id/resolve`: Resolves the case or marks it as false alarm.
 
+Dispatch
+- `GET /api/dispatch`: Returns the shared dispatch queue to dispatch-authorized users.
+- `POST /api/dispatch`: Persists a Police or Ambulance request, optionally linked to an incident.
+- `PATCH /api/dispatch/:id`: Allows dispatchers and admins to assign, mark en route, complete, or cancel a request.
+  Dispatch-request records are created automatically at startup for existing PostgreSQL databases; `schema.sql` also includes the table for fresh installations.
+
 Monitoring & Reporting
 - `GET /api/dashboard/summary`: Retrieves operational metrics and system health overview.
 - The administrator incident report includes a CSV download and a print-ready PDF flow; use the browser's print dialog to save the report as a PDF.
@@ -258,7 +266,9 @@ Real-Time Event Protocol
 Connect via WebSockets to `ws://localhost:3000`. Send an `AUTH` message containing the login token immediately after connecting; unauthenticated clients are closed, and only authenticated users with dashboard access receive events.
 
 Outgoing Events:
-- `NEW_THREAT_DETECTION`: Raised when a critical incident is detected and needs immediate attention.
+- `NEW_THREAT_DETECTION`: Raised to admin, security officer, and dispatcher dashboards when a critical incident is detected.
+- `DISPATCH_REQUESTED`: Sent to dispatch-authorized operations dashboards when a responder is requested.
+- `DISPATCH_UPDATED`: Sent when a dispatcher or admin changes a request's status.
 - `INCIDENT_UPDATED`: Sent when an incident is acknowledged, updated, or resolved.
 - `CAMERA_UPDATED`: Sent when a camera status or configuration changes.
 
@@ -283,7 +293,7 @@ The Python tests cover mocked weapon-model result handling and the fall-detectio
 - Replace seeded `laptop://default` camera entries with your approved sources. The browser camera viewer is a local webcam preview, not a CCTV stream gateway.
 - Use a reachable video source for AI inference and a matching `CAMERA_ID`. Configure a separate stream bridge if you need RTSP displayed in the browser.
 - Label manual AI Lab and camera test events as simulations.
-- Dispatch is a UI simulation, not a responder integration.
+- Dispatch requests are stored and routed to the in-app dispatcher queue, but do not contact real Police/Ambulance services; integrate and verify an approved external system before operational use.
 - SMS/WhatsApp require valid provider configuration. Email alerts are implemented but require working SMTP credentials and recipients; verify delivery before presenting notifications as operational.
 - Seeded demo accounts use shared example credentials and are for isolated local demonstrations only. Change or remove them before any shared or public deployment.
 - The project has not been validated as a production or safety-critical system. Test model accuracy, false positives, camera connectivity, notification delivery, access controls, and recovery behavior before operational use.

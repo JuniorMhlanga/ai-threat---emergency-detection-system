@@ -6,6 +6,7 @@
 DROP TABLE IF EXISTS audit_logs CASCADE;
 DROP TABLE IF EXISTS alert_recipients CASCADE;
 DROP TABLE IF EXISTS alerts CASCADE;
+DROP TABLE IF EXISTS dispatch_requests CASCADE;
 DROP TABLE IF EXISTS detections CASCADE;
 DROP TABLE IF EXISTS incidents CASCADE;
 DROP TABLE IF EXISTS cameras CASCADE;
@@ -106,6 +107,18 @@ CREATE TABLE audit_logs (
     timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE dispatch_requests (
+    id SERIAL PRIMARY KEY,
+    incident_id INTEGER REFERENCES incidents(id) ON DELETE SET NULL,
+    responder_type VARCHAR(20) NOT NULL CHECK (responder_type IN ('Police', 'Ambulance')),
+    status VARCHAR(20) NOT NULL CHECK (status IN ('requested', 'assigned', 'en_route', 'completed', 'cancelled')) DEFAULT 'requested',
+    requested_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    handled_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    notes TEXT,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 -- =============================================================================
 -- INDEXES FOR PERFORMANCE & QUERY OPTIMIZATION
 -- =============================================================================
@@ -115,6 +128,8 @@ CREATE INDEX idx_incidents_response_status ON incidents(response_status);
 CREATE INDEX idx_detections_incident_id ON detections(incident_id);
 CREATE INDEX idx_alerts_incident_id ON alerts(incident_id);
 CREATE INDEX idx_audit_logs_timestamp ON audit_logs(timestamp DESC);
+CREATE INDEX dispatch_requests_created_at_idx ON dispatch_requests(created_at DESC);
+CREATE INDEX dispatch_requests_status_idx ON dispatch_requests(status);
 
 -- =============================================================================
 -- INITIAL SEED DATA

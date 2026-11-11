@@ -7,7 +7,8 @@ import { IncidentTable } from './components/IncidentTable';
 import { IncidentModal } from './components/IncidentModal';
 import { AiSimulationPanel } from './components/AiSimulationPanel';
 import { AuditLogView } from './components/AuditLogView';
-import { User, Camera, Incident, AuditLog, DashboardSummary } from './types';
+import { DispatchQueue } from './components/DispatchQueue';
+import { User, Camera, Incident, AuditLog, DashboardSummary, DispatchRequest, DispatchStatus, ResponderType } from './types';
 import { canAccess } from '../auth.js';
 import { FileDown, Printer, ShieldAlert } from 'lucide-react';
 import { createIncidentReportCsv, createIncidentReportHtml } from './reportExport';
@@ -22,11 +23,13 @@ export default function App() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [cameras, setCameras] = useState<Camera[]>([]);
   const [incidents, setIncidents] = useState<Incident[]>([]);
+  const [dispatchRequests, setDispatchRequests] = useState<DispatchRequest[]>([]);
   const [dismissedAlertIds, setDismissedAlertIds] = useState<Set<number>>(new Set());
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [selectedIncident, setSelectedIncident] = useState<Incident | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [emergencyAlertMsg, setEmergencyAlertMsg] = useState<string | null>(null);
+  const [incidentActionError, setIncidentActionError] = useState<string | null>(null);
   const [reportExportError, setReportExportError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -48,7 +51,7 @@ export default function App() {
     }
   };
 
-  const hasAccess = (access: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch' | 'acknowledge' | 'resolve') => {
+  const hasAccess = (access: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch' | 'dispatch_manage' | 'acknowledge' | 'resolve') => {
     if (!currentUser) return false;
     return canAccess(currentUser.role_id, access);
   };
@@ -74,11 +77,12 @@ export default function App() {
     };
 
     try {
-      const [sumRes, camRes, incRes, logRes] = await Promise.all([
+      const [sumRes, camRes, incRes, logRes, dispatchRes] = await Promise.all([
         fetch('/api/dashboard/summary', { headers }),
         hasAccess('cameras') ? fetch('/api/cameras', { headers }) : Promise.resolve(null),
         hasAccess('incidents') ? fetch('/api/incidents', { headers }) : Promise.resolve(null),
         hasAccess('audit_logs') ? fetch('/api/audit-logs', { headers }) : Promise.resolve(null),
+        hasAccess('dispatch') ? fetch('/api/dispatch', { headers }) : Promise.resolve(null),
       ]);
 
       const dashboardSummary: DashboardSummary | null = sumRes.ok ? await sumRes.json() : null;
@@ -106,6 +110,14 @@ export default function App() {
         setAuditLogs(await logRes.json());
       } else if (logRes) {
         console.error('Failed to load audit logs:', logRes.status);
+      }
+
+      if (dispatchRes?.ok) {
+        setDispatchRequests(await dispatchRes.json());
+      } else if (dispatchRes) {
+        console.error('Failed to load dispatch queue:', dispatchRes.status);
+      } else {
+        setDispatchRequests([]);
       }
     } catch (err) {
       console.error('Failed to load API data:', err);
@@ -135,6 +147,11 @@ export default function App() {
           fetchData();
           setEmergencyAlertMsg(`CRITICAL THREAT: ${data.payload.incident.incident_type} flagged on Camera #${data.payload.incident.camera_id}`);
           setTimeout(() => setEmergencyAlertMsg(null), 6000);
+        } else if (data.event === 'DISPATCH_REQUESTED' || data.event === 'DISPATCH_UPDATED') {
+          void fetchData();
+          if (data.event === 'DISPATCH_REQUESTED' && data.payload?.responder_type) {
+            setEmergencyAlertMsg(`${data.payload.responder_type} response requested for ${data.payload.incident_type || 'sector-wide incident'}. Check the dispatch queue.`);
+          }
         } else if (data.event === 'INCIDENT_UPDATED' || data.event === 'CAMERA_UPDATED') {
           fetchData();
         }
@@ -192,9 +209,11 @@ export default function App() {
     setSummary(null);
     setCameras([]);
     setIncidents([]);
+    setDispatchRequests([]);
     setDismissedAlertIds(new Set());
     setAuditLogs([]);
     setEmergencyAlertMsg(null);
+    setIncidentActionError(null);
     setLoginForm({ username: '', password: '' });
     setLoginError('');
     localStorage.removeItem('smart-cctv-user');
@@ -268,43 +287,53 @@ export default function App() {
   const handleAcknowledge = async (id: number) => {
     if (!currentUser || !hasAccess('acknowledge')) return;
 
+    setIncidentActionError(null);
     try {
       const res = await fetch(`/api/incidents/${id}/acknowledge`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
-        body: JSON.stringify({ username: currentUser.username }),
+        body: JSON.stringify({}),
       });
-      if (res.ok) {
-        fetchData();
-        if (selectedIncident && selectedIncident.id === id) {
-          const updated = await res.json();
-          setSelectedIncident(updated);
-        }
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || `Server returned ${res.status}`);
       }
-    } catch (err) {
-      console.error('Acknowledge failed:', err);
+
+      const updated: Incident = data;
+      setIncidents((current) => current.map((incident) => incident.id === id ? { ...incident, ...updated } : incident));
+      setSelectedIncident((current) => current?.id === id ? { ...current, ...updated } : current);
+      void fetchData();
+    } catch (error) {
+      console.error('Acknowledge failed:', error);
+      setIncidentActionError(`Could not acknowledge incident #${id}: ${error instanceof Error ? error.message : 'Unexpected error'}`);
     }
   };
 
   const handleResolve = async (id: number, note: string, isFalseAlarm: boolean) => {
     if (!currentUser || !hasAccess('resolve')) return;
 
+    setIncidentActionError(null);
     try {
       const res = await fetch(`/api/incidents/${id}/resolve`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
         body: JSON.stringify({
-          username: currentUser.username,
           resolution_note: note,
           is_false_alarm: isFalseAlarm,
         }),
       });
-      if (res.ok) {
-        fetchData();
-        setSelectedIncident(null);
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || `Server returned ${res.status}`);
       }
-    } catch (err) {
-      console.error('Resolve failed:', err);
+
+      const updated: Incident = data;
+      setIncidents((current) => current.map((incident) => incident.id === id ? { ...incident, ...updated } : incident));
+      setSelectedIncident(null);
+      void fetchData();
+    } catch (error) {
+      console.error('Resolve failed:', error);
+      setIncidentActionError(`Could not resolve incident #${id}: ${error instanceof Error ? error.message : 'Unexpected error'}`);
     }
   };
 
@@ -345,20 +374,76 @@ export default function App() {
     }
   };
 
-  const handleEmergencyBroadcast = () => {
-    if (!currentUser || !hasAccess('dispatch')) return;
+  const handleEmergencyBroadcast = async (
+    incidentId?: number,
+    responderType: ResponderType = 'Police',
+    notes?: string,
+  ): Promise<boolean> => {
+    if (!currentUser || !accessToken || !hasAccess('dispatch')) return false;
 
-    const dispatchMessage = `EMERGENCY BROADCAST ISSUED: Security Units Dispatched to All Sector Gates.`;
-    setEmergencyAlertMsg(dispatchMessage);
-    setAuditLogs((prev) => [{
-      id: Date.now(),
-      user_id: currentUser.id,
-      username: currentUser.username,
-      action: 'DISPATCH_STARTED',
-      details: `${currentUser.username} initiated emergency dispatch for sector-wide security response.`,
-      timestamp: new Date().toISOString(),
-    }, ...prev]);
-    setTimeout(() => setEmergencyAlertMsg(null), 8000);
+    setIncidentActionError(null);
+    try {
+      const res = await fetch('/api/dispatch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + accessToken },
+        body: JSON.stringify({
+          ...(incidentId === undefined ? {} : { incident_id: incidentId }),
+          responder_type: responderType,
+          ...(notes?.trim() ? { notes: notes.trim() } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || `Server returned ${res.status}`);
+      }
+
+      setEmergencyAlertMsg(data?.message || `${responderType} request recorded in the dispatch queue.`);
+      window.setTimeout(() => setEmergencyAlertMsg(null), 8000);
+      void fetchData();
+      return true;
+    } catch (error) {
+      console.error('Dispatch request failed:', error);
+      setIncidentActionError(`Could not record dispatch request: ${error instanceof Error ? error.message : 'Unexpected error'}`);
+      return false;
+    }
+  };
+
+  const handleUpdateDispatchStatus = async (id: number, status: DispatchStatus) => {
+    if (!accessToken || !hasAccess('dispatch_manage')) return;
+    setIncidentActionError(null);
+    try {
+      const res = await fetch(`/api/dispatch/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + accessToken },
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(data?.error || `Server returned ${res.status}`);
+
+      const updatedRequest: DispatchRequest = data;
+      setDispatchRequests((current) => current.map((request) => request.id === id ? updatedRequest : request));
+      void fetchData();
+    } catch (error) {
+      console.error('Dispatch status update failed:', error);
+      setIncidentActionError(`Could not update dispatch request #${id}: ${error instanceof Error ? error.message : 'Unexpected error'}`);
+    }
+  };
+
+  const handleIncidentDispatch = (
+    incidentId: number,
+    responderType: ResponderType,
+    notes: string,
+  ) => handleEmergencyBroadcast(incidentId, responderType, notes);
+
+  const handleCameraTestDetection = async (
+    cameraId: number,
+    incidentType: 'Weapon Detected' | 'Fall/Collapse',
+  ) => {
+    try {
+      await handleTriggerWebhook(cameraId, incidentType);
+    } catch (error) {
+      setIncidentActionError(`Could not create the simulated detection: ${error instanceof Error ? error.message : 'Unexpected error'}`);
+    }
   };
 
   const handleClearAlerts = () => {
@@ -385,7 +470,7 @@ export default function App() {
   const adminReportRows = incidents.map((incident) => {
     const assignedSecurity = incident.acknowledged_by || 'Unassigned';
     const dispatchEntry = auditLogs.find((log) =>
-      log.action === 'DISPATCH_STARTED' || /dispatch/i.test(log.details)
+      log.action.startsWith('DISPATCH_') && log.details.includes(`Incident #${incident.id}`)
     );
 
     return {
@@ -403,7 +488,7 @@ export default function App() {
   });
 
   const dispatchReportRows = auditLogs
-    .filter((log) => log.action === 'DISPATCH_STARTED' || /dispatch/i.test(log.details))
+    .filter((log) => log.action.startsWith('DISPATCH_'))
     .slice(0, 5)
     .map((log) => ({
       initiator: log.username || 'Unknown',
@@ -530,7 +615,7 @@ export default function App() {
           <div className="rounded-2xl border border-amber-700/40 bg-amber-950/20 p-5">
             <p className="text-xs uppercase tracking-[0.25em] text-amber-300">Dispatcher view</p>
             <h2 className="mt-2 text-2xl font-bold text-white">Emergency dispatch and response board</h2>
-            <p className="mt-2 text-sm text-slate-300">Prioritize incidents, trigger emergency alerts, and coordinate response actions for critical threats.</p>
+            <p className="mt-2 text-sm text-slate-300">Prioritize incoming incidents, route Police or Ambulance requests, and track response progress.</p>
           </div>
 
           <MetricsOverview
@@ -543,25 +628,30 @@ export default function App() {
               <div className="mb-3 flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-200">Priority incident queue</h3>
                 <button
-                  onClick={handleEmergencyBroadcast}
+                  onClick={() => void handleEmergencyBroadcast()}
                   className="rounded-lg bg-red-600 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-white hover:bg-red-500"
                 >
-                  Dispatch alert
+                  Request Police (sector-wide)
                 </button>
               </div>
               <IncidentTable
                 incidents={incidents.filter((incident) => incident.severity === 'CRITICAL' || incident.severity === 'HIGH')}
                 onSelectIncident={setSelectedIncident}
-                onAcknowledge={handleAcknowledge}
+                onAcknowledge={hasAccess('acknowledge') ? handleAcknowledge : undefined}
               />
             </div>
 
             <div className="space-y-4">
               <LiveAlertsPanel
                 incidents={incidents.filter((incident) => !dismissedAlertIds.has(incident.id))}
-                onAcknowledge={handleAcknowledge}
+                onAcknowledge={hasAccess('acknowledge') ? handleAcknowledge : undefined}
                 onSelectIncident={setSelectedIncident}
                 onClearAlerts={handleClearAlerts}
+              />
+              <DispatchQueue
+                requests={dispatchRequests}
+                canManage={hasAccess('dispatch_manage')}
+                onUpdateStatus={handleUpdateDispatchStatus}
               />
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
                 <h3 className="text-sm font-bold text-slate-200">Dispatch checklist</h3>
@@ -597,7 +687,7 @@ export default function App() {
               <CameraGrid
                 cameras={cameras}
                 recentIncidents={incidents}
-                onSimulateDetection={hasAccess('ai_lab') ? handleTriggerWebhook : () => undefined}
+                onSimulateDetection={hasAccess('ai_lab') ? handleCameraTestDetection : undefined}
               />
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
                 <h3 className="text-sm font-bold text-slate-200">Opened incidents</h3>
@@ -605,7 +695,7 @@ export default function App() {
                   <IncidentTable
                     incidents={incidents.filter((incident) => incident.response_status !== 'resolved' && incident.response_status !== 'false_alarm')}
                     onSelectIncident={setSelectedIncident}
-                    onAcknowledge={handleAcknowledge}
+                    onAcknowledge={hasAccess('acknowledge') ? handleAcknowledge : undefined}
                   />
                 </div>
               </div>
@@ -614,9 +704,14 @@ export default function App() {
             <div className="space-y-4">
               <LiveAlertsPanel
                 incidents={incidents.filter((incident) => !dismissedAlertIds.has(incident.id))}
-                onAcknowledge={handleAcknowledge}
+                onAcknowledge={hasAccess('acknowledge') ? handleAcknowledge : undefined}
                 onSelectIncident={setSelectedIncident}
                 onClearAlerts={handleClearAlerts}
+              />
+              <DispatchQueue
+                requests={dispatchRequests}
+                canManage={hasAccess('dispatch_manage')}
+                onUpdateStatus={handleUpdateDispatchStatus}
               />
             </div>
           </div>
@@ -673,9 +768,15 @@ export default function App() {
             <CameraGrid
               cameras={cameras}
               recentIncidents={incidents}
-              onSimulateDetection={hasAccess('ai_lab') ? handleTriggerWebhook : () => undefined}
+              onSimulateDetection={hasAccess('ai_lab') ? handleCameraTestDetection : undefined}
             />
           </div>
+
+          <DispatchQueue
+            requests={dispatchRequests}
+            canManage={hasAccess('dispatch_manage')}
+            onUpdateStatus={handleUpdateDispatchStatus}
+          />
 
           <div className="lg:col-span-1">
             <LiveAlertsPanel
@@ -697,7 +798,7 @@ export default function App() {
             <IncidentTable
               incidents={incidents.slice(0, 5)}
               onSelectIncident={setSelectedIncident}
-              onAcknowledge={handleAcknowledge}
+              onAcknowledge={hasAccess('acknowledge') ? handleAcknowledge : undefined}
             />
           )}
         </div>
@@ -885,12 +986,13 @@ export default function App() {
         currentUser={currentUser}
         activeTab={activeTab}
         visibleTabs={visibleTabs}
+        canDispatch={hasAccess('dispatch')}
         setActiveTab={(tab) => {
           if (hasAccess(tab)) setActiveTab(tab);
         }}
         wsConnected={wsConnected}
         unacknowledgedCount={unackCount}
-        onEmergencyBroadcast={handleEmergencyBroadcast}
+        onEmergencyBroadcast={() => { void handleEmergencyBroadcast(); }}
         onLogout={handleLogout}
       />
 
@@ -903,6 +1005,15 @@ export default function App() {
             <span>{emergencyAlertMsg}</span>
           </div>
           <button onClick={() => setEmergencyAlertMsg(null)} className="text-white hover:text-red-200">
+            ✕
+          </button>
+        </div>
+      )}
+
+      {incidentActionError && (
+        <div role="alert" className="flex items-center justify-between gap-4 border-b border-red-800 bg-red-950 px-4 py-2 text-xs text-red-200">
+          <span>{incidentActionError}</span>
+          <button type="button" onClick={() => setIncidentActionError(null)} className="text-red-200 hover:text-white" aria-label="Dismiss error">
             ✕
           </button>
         </div>
@@ -928,7 +1039,7 @@ export default function App() {
             <CameraGrid
               cameras={cameras}
               recentIncidents={incidents}
-              onSimulateDetection={hasAccess('ai_lab') ? handleTriggerWebhook : () => undefined}
+              onSimulateDetection={hasAccess('ai_lab') ? handleCameraTestDetection : undefined}
             />
           </div>
         )}
@@ -942,13 +1053,13 @@ export default function App() {
             <IncidentTable
               incidents={incidents}
               onSelectIncident={setSelectedIncident}
-              onAcknowledge={handleAcknowledge}
+              onAcknowledge={hasAccess('acknowledge') ? handleAcknowledge : undefined}
             />
           </div>
         )}
 
         {hasAccess('ai_lab') && activeTab === 'ai_lab' && (
-          <AiSimulationPanel accessToken={accessToken || ''} onTriggerWebhook={handleTriggerWebhook} />
+          <AiSimulationPanel accessToken={accessToken || ''} cameras={cameras} onTriggerWebhook={handleTriggerWebhook} />
         )}
 
         {hasAccess('audit_logs') && activeTab === 'audit_logs' && (
@@ -961,6 +1072,11 @@ export default function App() {
         onClose={() => setSelectedIncident(null)}
         onAcknowledge={handleAcknowledge}
         onResolve={handleResolve}
+        onDispatch={handleIncidentDispatch}
+        canAcknowledge={hasAccess('acknowledge')}
+        canResolve={hasAccess('resolve')}
+        canDispatch={hasAccess('dispatch')}
+        actionError={incidentActionError}
       />
 
       <footer className="bg-slate-900 border-t border-slate-800 py-4 text-center text-xs text-slate-500">

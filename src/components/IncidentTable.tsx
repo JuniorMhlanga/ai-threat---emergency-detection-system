@@ -14,7 +14,7 @@ import { Incident } from '../types';
 interface IncidentTableProps {
   incidents: Incident[];
   onSelectIncident: (incident: Incident) => void;
-  onAcknowledge: (id: number) => void;
+  onAcknowledge?: (id: number) => void;
 }
 
 export const IncidentTable: React.FC<IncidentTableProps> = ({
@@ -173,8 +173,9 @@ export const IncidentTable: React.FC<IncidentTableProps> = ({
                     <td className="py-3 px-4 text-slate-400 font-mono text-[11px]">{new Date(inc.timestamp).toLocaleString()}</td>
 
                     <td className="py-3 px-4 text-right space-x-2">
-                      {isUnack && (
+                      {isUnack && onAcknowledge && (
                         <button
+                          type="button"
                           onClick={() => onAcknowledge(inc.id)}
                           className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[10px] font-bold transition-all"
                         >

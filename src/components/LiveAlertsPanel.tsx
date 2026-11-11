@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { 
   Bell, 
   ShieldAlert, 
@@ -15,7 +15,7 @@ import { Incident } from '../types';
 
 interface LiveAlertsPanelProps {
   incidents: Incident[];
-  onAcknowledge: (incidentId: number) => void;
+  onAcknowledge?: (incidentId: number) => void;
   onSelectIncident: (incident: Incident) => void;
   onClearAlerts?: () => void;
 }
@@ -26,11 +26,53 @@ export const LiveAlertsPanel: React.FC<LiveAlertsPanelProps> = ({
   onSelectIncident,
   onClearAlerts
 }) => {
-  const [audioEnabled, setAudioEnabled] = useState(true);
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const previousPendingIdsRef = useRef<Set<number>>(new Set());
 
-  // Unacknowledged or critical incidents
   const pendingIncidents = incidents.filter(i => i.response_status === 'unacknowledged');
-  const acknowledgedIncidents = incidents.filter(i => i.response_status === 'acknowledged');
+
+  useEffect(() => {
+    const pendingIds = new Set(pendingIncidents.map((incident) => incident.id));
+    const hasNewPendingIncident = [...pendingIds].some((id) => !previousPendingIdsRef.current.has(id));
+    previousPendingIdsRef.current = pendingIds;
+
+    const context = audioContextRef.current;
+    if (!audioEnabled || !hasNewPendingIncident || !context || context.state !== 'running') return;
+
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.frequency.value = 880;
+    gain.gain.value = 0.08;
+    oscillator.connect(gain);
+    gain.connect(context.destination);
+    oscillator.start();
+    oscillator.stop(context.currentTime + 0.18);
+  }, [audioEnabled, incidents]);
+
+  useEffect(() => () => {
+    void audioContextRef.current?.close();
+    audioContextRef.current = null;
+  }, []);
+
+  const toggleAlertAudio = async () => {
+    if (audioEnabled) {
+      setAudioEnabled(false);
+      return;
+    }
+
+    try {
+      const context = audioContextRef.current ?? new AudioContext();
+      audioContextRef.current = context;
+      await context.resume();
+      setAudioError(null);
+      setAudioEnabled(true);
+    } catch (error) {
+      console.error('Could not enable alert audio:', error);
+      setAudioError('Alert sound is unavailable in this browser.');
+    }
+  };
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-lg flex flex-col h-full">
@@ -61,7 +103,8 @@ export const LiveAlertsPanel: React.FC<LiveAlertsPanelProps> = ({
           )}
 
           <button
-            onClick={() => setAudioEnabled(!audioEnabled)}
+            type="button"
+            onClick={() => void toggleAlertAudio()}
             className={`p-1.5 rounded-lg border transition-all ${
               audioEnabled 
                 ? 'bg-amber-950/60 text-amber-400 border-amber-800/60' 
@@ -73,6 +116,7 @@ export const LiveAlertsPanel: React.FC<LiveAlertsPanelProps> = ({
           </button>
         </div>
       </div>
+      {audioError && <p role="status" className="border-b border-slate-800 px-4 py-2 text-[10px] text-amber-300">{audioError}</p>}
 
       {/* Incident List */}
       <div className="p-3 space-y-3 overflow-y-auto max-h-[500px] flex-1">
@@ -134,20 +178,21 @@ export const LiveAlertsPanel: React.FC<LiveAlertsPanelProps> = ({
                     <ChevronRight className="w-3.5 h-3.5" />
                   </button>
 
-                  {isUnack ? (
+                  {isUnack && onAcknowledge ? (
                     <button
+                      type="button"
                       onClick={() => onAcknowledge(inc.id)}
                       className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] px-2.5 py-1 rounded-md shadow flex items-center space-x-1 transition-all"
                     >
                       <Check className="w-3 h-3" />
                       <span>Acknowledge</span>
                     </button>
-                  ) : (
+                  ) : !isUnack ? (
                     <span className="text-[10px] text-emerald-400 font-semibold flex items-center space-x-1">
                       <Check className="w-3 h-3" />
                       <span>Acked by {inc.acknowledged_by || 'Officer'}</span>
                     </span>
-                  )}
+                  ) : null}
                 </div>
 
               </div>

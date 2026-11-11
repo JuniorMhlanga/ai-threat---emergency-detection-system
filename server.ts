@@ -191,6 +191,25 @@ interface AuditLog {
   timestamp: string;
 }
 
+type ResponderType = "Police" | "Ambulance";
+type DispatchStatus = "requested" | "assigned" | "en_route" | "completed" | "cancelled";
+
+interface DispatchRequest {
+  id: number;
+  incident_id: number | null;
+  incident_type: string | null;
+  camera_location: string | null;
+  responder_type: ResponderType;
+  status: DispatchStatus;
+  requested_by: number;
+  requester_username: string;
+  handled_by: number | null;
+  handler_username: string | null;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 async function ensureDatabaseReady() {
   if (!pool) {
     return false;
@@ -263,6 +282,20 @@ async function ensureDatabaseReady() {
         details TEXT,
         timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
+
+      CREATE TABLE IF NOT EXISTS dispatch_requests (
+        id SERIAL PRIMARY KEY,
+        incident_id INTEGER REFERENCES incidents(id) ON DELETE SET NULL,
+        responder_type VARCHAR(20) NOT NULL CHECK (responder_type IN ('Police', 'Ambulance')),
+        status VARCHAR(20) NOT NULL CHECK (status IN ('requested', 'assigned', 'en_route', 'completed', 'cancelled')) DEFAULT 'requested',
+        requested_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+        handled_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        notes TEXT,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS dispatch_requests_created_at_idx ON dispatch_requests(created_at DESC);
+      CREATE INDEX IF NOT EXISTS dispatch_requests_status_idx ON dispatch_requests(status);
 
       CREATE TABLE IF NOT EXISTS auth_sessions (
         id VARCHAR(64) PRIMARY KEY,
@@ -473,7 +506,7 @@ async function requireAuth(req: any, res: any, next: any) {
   }
 }
 
-function requirePermission(permission: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch' | 'acknowledge' | 'resolve') {
+function requirePermission(permission: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch' | 'dispatch_manage' | 'acknowledge' | 'resolve') {
   return (req: any, res: any, next: any) => {
     if (!req.user) {
       return res.status(401).json({ error: 'Authentication required' });
@@ -756,6 +789,7 @@ let auditLogs: AuditLog[] = [
   { id: 2, user_id: 2, username: "officer_john", action: "INCIDENT_ACKNOWLEDGE", details: "Acknowledged Incident #102 (Fall/Collapse in West Parking)", timestamp: new Date(Date.now() - 1000 * 60 * 30).toISOString() },
   { id: 3, user_id: 1, username: "admin", action: "CAMERA_UPDATE", details: "Camera #5 status updated to warning (low frame rate detected)", timestamp: new Date(Date.now() - 1000 * 60 * 10).toISOString() },
 ];
+let dispatchRequests: DispatchRequest[] = [];
 
 // Helper to write to audit log
 async function addAuditLog(userId: number | null, username: string, action: string, details: string) {
@@ -789,16 +823,18 @@ async function addAuditLog(userId: number | null, username: string, action: stri
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
-function broadcastWebSocketMessage(event: string, payload: any) {
+function broadcastWebSocketMessage(event: string, payload: any, roleIds?: number[]) {
   const message = JSON.stringify({ event, payload, timestamp: new Date().toISOString() });
   wss.clients.forEach((client) => {
-    if (client.readyState === WebSocket.OPEN && authenticatedWebSocketClients.has(client)) {
+    if (client.readyState === WebSocket.OPEN && authenticatedWebSocketClients.has(client) &&
+      (!roleIds || roleIds.includes(webSocketRoleIds.get(client) ?? -1))) {
       client.send(message);
     }
   });
 }
 
 const authenticatedWebSocketClients = new WeakSet<WebSocket>();
+const webSocketRoleIds = new WeakMap<WebSocket, number>();
 const webSocketSessionIds = new WeakMap<WebSocket, string>();
 const webSocketsBySession = new Map<string, Set<WebSocket>>();
 
@@ -844,6 +880,7 @@ wss.on("connection", (ws) => {
           return;
         }
         authenticatedWebSocketClients.add(ws);
+        webSocketRoleIds.set(ws, decoded.role_id);
         webSocketSessionIds.set(ws, decoded.jti);
         const sessionSockets = webSocketsBySession.get(decoded.jti) || new Set<WebSocket>();
         sessionSockets.add(ws);
@@ -1330,7 +1367,7 @@ app.get("/api/incidents/:id/full-details", requireAuth, requirePermission('incid
 
 app.patch("/api/incidents/:id/acknowledge", requireAuth, requirePermission('acknowledge'), async (req, res) => {
   const id = parseInt(req.params.id, 10);
-  const officerName = req.body.username || "officer_john";
+  const officerName = req.user.username;
   try {
     let incident = incidents.find(i => i.id === id);
     if (pool) {
@@ -1364,8 +1401,8 @@ app.patch("/api/incidents/:id/acknowledge", requireAuth, requirePermission('ackn
 
 app.patch("/api/incidents/:id/resolve", requireAuth, requirePermission('resolve'), async (req, res) => {
   const id = parseInt(req.params.id, 10);
-  const { username, resolution_note, is_false_alarm } = req.body;
-  const officerName = username || "officer_john";
+  const { resolution_note, is_false_alarm } = req.body;
+  const officerName = req.user.username;
   const responseStatus = is_false_alarm ? "false_alarm" : "resolved";
   try {
     let incident = incidents.find(i => i.id === id);
@@ -1393,6 +1430,208 @@ app.patch("/api/incidents/:id/resolve", requireAuth, requirePermission('resolve'
   } catch (error) {
     console.error("[Database Error] Incident resolution failed", error);
     res.status(500).json({ error: "Failed to resolve incident in the configured database" });
+  }
+});
+
+app.get("/api/dispatch", requireAuth, requirePermission('dispatch'), async (_req, res) => {
+  try {
+    if (!pool) return res.json(dispatchRequests);
+    const result = await pool.query(
+      `SELECT d.id, d.incident_id, i.incident_type, c.location AS camera_location,
+              d.responder_type, d.status, d.requested_by, requester.username AS requester_username,
+              d.handled_by, handler.username AS handler_username, d.notes, d.created_at, d.updated_at
+       FROM dispatch_requests d
+       LEFT JOIN incidents i ON i.id = d.incident_id
+       LEFT JOIN cameras c ON c.id = i.camera_id
+       JOIN users requester ON requester.id = d.requested_by
+       LEFT JOIN users handler ON handler.id = d.handled_by
+       ORDER BY d.created_at DESC
+       LIMIT 200`
+    );
+    res.json(result.rows);
+  } catch (error) {
+    console.error("[Database Error] Dispatch queue query failed", error);
+    res.status(500).json({ error: "Failed to load dispatch requests" });
+  }
+});
+
+app.post("/api/dispatch", requireAuth, requirePermission('dispatch'), async (req, res) => {
+  const { incident_id: incidentId, responder_type: responderType, notes } = req.body;
+  if (incidentId !== undefined && (!Number.isInteger(incidentId) || incidentId < 1)) {
+    return res.status(400).json({ error: "incident_id must be a positive integer" });
+  }
+  if (responderType !== "Police" && responderType !== "Ambulance") {
+    return res.status(400).json({ error: "responder_type must be Police or Ambulance" });
+  }
+  if (notes !== undefined && (typeof notes !== "string" || notes.length > 1000)) {
+    return res.status(400).json({ error: "notes must be text no longer than 1,000 characters" });
+  }
+
+  try {
+    const incident = incidentId === undefined
+      ? undefined
+      : pool
+        ? (await pool.query(
+            `SELECT i.id, i.incident_type, i.response_status, c.location AS camera_location
+             FROM incidents i JOIN cameras c ON c.id = i.camera_id WHERE i.id = $1`,
+            [incidentId]
+          )).rows[0]
+        : incidents.find((item) => item.id === incidentId);
+    if (incidentId !== undefined && !incident) return res.status(404).json({ error: "Incident not found" });
+    if (incident && (incident.response_status === "resolved" || incident.response_status === "false_alarm")) {
+      return res.status(409).json({ error: "A responder cannot be requested for a closed incident" });
+    }
+
+    const detail = incident
+      ? `${req.user.username} requested ${responderType} for Incident #${incidentId} (${incident.incident_type}).`
+      : `${req.user.username} requested a sector-wide ${responderType} response.`;
+    let request: DispatchRequest;
+
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const inserted = await client.query(
+          `INSERT INTO dispatch_requests (incident_id, responder_type, requested_by, notes)
+           VALUES ($1, $2, $3, $4)
+           RETURNING id, incident_id, responder_type, status, requested_by, handled_by, notes, created_at, updated_at`,
+          [incidentId ?? null, responderType, req.user.id, notes?.trim() || null]
+        );
+        const audit = await client.query(
+          `INSERT INTO audit_logs (user_id, action, details) VALUES ($1, 'DISPATCH_REQUESTED', $2)
+           RETURNING id, user_id, action, details, timestamp`,
+          [req.user.id, detail]
+        );
+        const row = inserted.rows[0];
+        request = {
+          ...row,
+          incident_type: incident?.incident_type ?? null,
+          camera_location: incident?.camera_location ?? null,
+          requester_username: req.user.username,
+          handler_username: null,
+        };
+        auditLogs.unshift({ ...audit.rows[0], username: req.user.username });
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    } else {
+      request = {
+        id: dispatchRequests.reduce((max, item) => Math.max(max, item.id), 0) + 1,
+        incident_id: incidentId ?? null,
+        incident_type: incident?.incident_type ?? null,
+        camera_location: incident?.camera_location ?? null,
+        responder_type: responderType,
+        status: "requested",
+        requested_by: req.user.id,
+        requester_username: req.user.username,
+        handled_by: null,
+        handler_username: null,
+        notes: notes?.trim() || null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      };
+      dispatchRequests.unshift(request);
+      await addAuditLog(req.user.id, req.user.username, "DISPATCH_REQUESTED", detail);
+    }
+
+    broadcastWebSocketMessage("DISPATCH_REQUESTED", request, [1, 2, 3]);
+    res.status(201).json({
+      request,
+      message: `${responderType} dispatch request recorded for the dispatcher queue. An external agency integration is not configured.`,
+    });
+  } catch (error) {
+    console.error("[Database Error] Dispatch request could not be persisted", error);
+    res.status(500).json({ error: "Failed to save dispatch request" });
+  }
+});
+
+app.patch("/api/dispatch/:id", requireAuth, requirePermission('dispatch_manage'), async (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const nextStatus = req.body.status as DispatchStatus;
+  const transitions: Record<DispatchStatus, DispatchStatus[]> = {
+    requested: ["assigned", "cancelled"],
+    assigned: ["en_route", "cancelled"],
+    en_route: ["completed", "cancelled"],
+    completed: [],
+    cancelled: [],
+  };
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: "Invalid dispatch request ID" });
+  if (!Object.hasOwn(transitions, nextStatus)) {
+    return res.status(400).json({ error: "Invalid dispatch status" });
+  }
+
+  try {
+    let request: DispatchRequest | undefined;
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const updated = await client.query(
+          `UPDATE dispatch_requests SET status = $1, handled_by = $2, updated_at = CURRENT_TIMESTAMP
+           WHERE id = $3 AND status = ANY($4::varchar[])
+           RETURNING id, incident_id, responder_type, status, requested_by, handled_by, notes, created_at, updated_at`,
+          [nextStatus, req.user.id, id, Object.entries(transitions)
+            .filter(([, allowed]) => allowed.includes(nextStatus))
+            .map(([status]) => status)]
+        );
+        if (!updated.rows[0]) {
+          const exists = await client.query("SELECT status FROM dispatch_requests WHERE id = $1", [id]);
+          await client.query("ROLLBACK");
+          if (!exists.rows[0]) return res.status(404).json({ error: "Dispatch request not found" });
+          return res.status(409).json({ error: "This dispatch status transition is not allowed" });
+        }
+        const audit = await client.query(
+          `INSERT INTO audit_logs (user_id, action, details) VALUES ($1, 'DISPATCH_STATUS_UPDATED', $2)
+           RETURNING id, user_id, action, details, timestamp`,
+          [req.user.id, `${req.user.username} changed dispatch request #${id} to ${nextStatus}.`]
+        );
+        const row = updated.rows[0];
+        const related = await client.query(
+          `SELECT i.incident_type, c.location AS camera_location, requester.username AS requester_username
+           FROM dispatch_requests d
+           LEFT JOIN incidents i ON i.id = d.incident_id
+           LEFT JOIN cameras c ON c.id = i.camera_id
+           JOIN users requester ON requester.id = d.requested_by
+           WHERE d.id = $1`,
+          [id]
+        );
+        const handler = await client.query("SELECT username FROM users WHERE id = $1", [req.user.id]);
+        request = {
+          ...row,
+          ...related.rows[0],
+          handler_username: handler.rows[0]?.username ?? null,
+        };
+        auditLogs.unshift({ ...audit.rows[0], username: req.user.username });
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    } else {
+      const current = dispatchRequests.find((item) => item.id === id);
+      if (!current) return res.status(404).json({ error: "Dispatch request not found" });
+      if (!transitions[current.status].includes(nextStatus)) {
+        return res.status(409).json({ error: "This dispatch status transition is not allowed" });
+      }
+      current.status = nextStatus;
+      current.handled_by = req.user.id;
+      current.handler_username = req.user.username;
+      current.updated_at = new Date().toISOString();
+      request = current;
+      await addAuditLog(req.user.id, req.user.username, "DISPATCH_STATUS_UPDATED", `Dispatch request #${id} changed to ${nextStatus}.`);
+    }
+
+    broadcastWebSocketMessage("DISPATCH_UPDATED", request, [1, 2, 3]);
+    res.json(request);
+  } catch (error) {
+    console.error("[Database Error] Dispatch request update failed", error);
+    res.status(500).json({ error: "Failed to update dispatch request" });
   }
 });
 
@@ -1589,7 +1828,7 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
       detection: newDetection,
       alerts: outboundAlerts,
     };
-    broadcastWebSocketMessage("NEW_THREAT_DETECTION", payload);
+    broadcastWebSocketMessage("NEW_THREAT_DETECTION", payload, [1, 2, 3]);
 
     console.log(`[Threat Event] Ingested ${incident_type} for Camera #${cam.id} -> Incident #${newIncidentId}`);
     res.status(201).json({

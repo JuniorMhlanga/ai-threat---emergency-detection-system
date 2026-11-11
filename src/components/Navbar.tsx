@@ -17,6 +17,7 @@ interface NavbarProps {
   currentUser: User;
   activeTab: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs';
   visibleTabs: Array<'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs'>;
+  canDispatch: boolean;
   setActiveTab: (tab: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs') => void;
   wsConnected: boolean;
   unacknowledgedCount: number;
@@ -28,6 +29,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   currentUser,
   activeTab,
   visibleTabs,
+  canDispatch,
   setActiveTab,
   wsConnected,
   unacknowledgedCount,
@@ -104,13 +106,14 @@ export const Navbar: React.FC<NavbarProps> = ({
               </span>
             </div>
 
-            {currentUser.role_id !== 4 && (
+            {canDispatch && (
               <button
+                type="button"
                 onClick={onEmergencyBroadcast}
                 className="bg-red-600 hover:bg-red-700 active:scale-95 text-white font-semibold text-xs px-3 py-2 rounded-lg shadow-lg shadow-red-900/30 border border-red-500/50 flex items-center space-x-1.5 transition-all h-10 whitespace-nowrap flex-shrink-0"
               >
                 <Radio className="w-4 h-4 animate-spin flex-shrink-0" />
-                <span className="hidden sm:inline">Dispatch Alert</span>
+                <span className="hidden sm:inline">Request Police</span>
               </button>
             )}
 

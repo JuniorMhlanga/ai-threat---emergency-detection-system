@@ -11,6 +11,28 @@ test('super admin has all permissions', () => {
 test('security officer cannot access audit logs', () => {
   assert.equal(canAccess(2, 'audit_logs'), false);
   assert.equal(canAccess(2, 'cameras'), true);
+  assert.equal(canAccess(2, 'acknowledge'), true);
+  assert.equal(canAccess(2, 'resolve'), true);
+});
+
+test('dispatcher can request dispatch but cannot acknowledge or resolve incidents', () => {
+  assert.equal(canAccess(3, 'dispatch'), true);
+  assert.equal(canAccess(3, 'incidents'), true);
+  assert.equal(canAccess(3, 'acknowledge'), false);
+  assert.equal(canAccess(3, 'resolve'), false);
+});
+
+test('security officer and admin can record dispatch requests', () => {
+  assert.equal(canAccess(1, 'dispatch'), true);
+  assert.equal(canAccess(2, 'dispatch'), true);
+  assert.equal(canAccess(4, 'dispatch'), false);
+});
+
+test('only dispatchers and admins can manage dispatch request status', () => {
+  assert.equal(canAccess(1, 'dispatch_manage'), true);
+  assert.equal(canAccess(2, 'dispatch_manage'), false);
+  assert.equal(canAccess(3, 'dispatch_manage'), true);
+  assert.equal(canAccess(4, 'dispatch_manage'), false);
 });
 
 test('auditor is read-only', () => {
@@ -27,6 +49,7 @@ test('role permissions are defined for supported roles', () => {
     'ai_lab',
     'audit_logs',
     'dispatch',
+    'dispatch_manage',
     'acknowledge',
     'resolve',
   ]);

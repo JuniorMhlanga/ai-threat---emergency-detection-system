@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   X, 
   ShieldAlert, 
@@ -13,28 +13,48 @@ import {
   Building,
   UserCheck
 } from 'lucide-react';
-import { Incident } from '../types';
+import { Incident, ResponderType } from '../types';
 
 interface IncidentModalProps {
   incident: Incident | null;
   onClose: () => void;
   onAcknowledge: (id: number) => void;
   onResolve: (id: number, note: string, isFalseAlarm: boolean) => void;
+  onDispatch: (incidentId: number, responderType: ResponderType, notes: string) => Promise<boolean>;
+  canAcknowledge: boolean;
+  canResolve: boolean;
+  canDispatch: boolean;
+  actionError?: string | null;
 }
 
 export const IncidentModal: React.FC<IncidentModalProps> = ({
   incident,
   onClose,
   onAcknowledge,
-  onResolve
+  onResolve,
+  onDispatch,
+  canAcknowledge,
+  canResolve,
+  canDispatch,
+  actionError
 }) => {
   const [resolutionNote, setResolutionNote] = useState('');
   const [dispatchSuccess, setDispatchSuccess] = useState(false);
+  const [responderType, setResponderType] = useState<ResponderType>('Police');
+  const [dispatchNotes, setDispatchNotes] = useState('');
+
+  useEffect(() => {
+    if (!incident) return;
+    setResponderType(incident.incident_type === 'Fall/Collapse' ? 'Ambulance' : 'Police');
+    setDispatchNotes('');
+    setDispatchSuccess(false);
+  }, [incident?.id, incident?.incident_type]);
 
   if (!incident) return null;
 
   const detection = incident.detection;
   const isUnack = incident.response_status === 'unacknowledged';
+  const isClosed = incident.response_status === 'resolved' || incident.response_status === 'false_alarm';
 
   const statusTimeline = [
     { label: 'Logged', time: incident.timestamp, active: true },
@@ -42,9 +62,11 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
     ...(incident.response_status === 'resolved' || incident.response_status === 'false_alarm' ? [{ label: 'Closed', time: incident.acknowledged_at || incident.timestamp, active: true }] : []),
   ];
 
-  const handleDispatchGuard = () => {
-    setDispatchSuccess(true);
-    setTimeout(() => setDispatchSuccess(false), 4000);
+  const handleDispatchGuard = async () => {
+    if (await onDispatch(incident.id, responderType, dispatchNotes)) {
+      setDispatchSuccess(true);
+      setTimeout(() => setDispatchSuccess(false), 4000);
+    }
   };
 
   return (
@@ -93,7 +115,7 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
           {dispatchSuccess && (
             <div className="p-3 bg-emerald-950/90 border border-emerald-800 text-emerald-300 rounded-xl text-xs flex items-center space-x-2 animate-bounce">
               <UserCheck className="w-5 h-5 text-emerald-400" />
-              <span>Emergency Dispatch Signal Sent to Security Patrol Unit B2.</span>
+              <span>{responderType} request recorded in the dispatch queue for dispatcher follow-up.</span>
             </div>
           )}
 
@@ -186,11 +208,12 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
 
           {/* Action Area */}
           <div className="pt-4 border-t border-slate-800 space-y-3">
-            <h4 className="text-xs font-bold text-slate-300">Security officer response actions</h4>
+            <h4 className="text-xs font-bold text-slate-300">Incident actions</h4>
             
             <div className="flex flex-wrap gap-2">
-              {isUnack && (
+              {canAcknowledge && isUnack && (
                 <button
+                  type="button"
                   onClick={() => onAcknowledge(incident.id)}
                   className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs px-4 py-2.5 rounded-xl shadow flex items-center space-x-1.5 transition-all"
                 >
@@ -199,29 +222,63 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
                 </button>
               )}
 
-              <button
-                onClick={handleDispatchGuard}
-                className="bg-red-600 hover:bg-red-500 text-white font-semibold text-xs px-4 py-2.5 rounded-xl shadow flex items-center space-x-1.5 transition-all"
-              >
-                <Radio className="w-4 h-4 animate-spin" />
-                <span>Dispatch Emergency Patrol</span>
-              </button>
+              {canDispatch && !isClosed && (
+                <div className="flex w-full flex-wrap items-end gap-2">
+                  <label className="flex flex-col gap-1 text-[10px] text-slate-400">
+                    Responder
+                    <select
+                      value={responderType}
+                      onChange={(event) => setResponderType(event.target.value as ResponderType)}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200"
+                    >
+                      <option value="Police">Police</option>
+                      <option value="Ambulance">Ambulance</option>
+                    </select>
+                  </label>
+                  <label className="flex min-w-48 flex-1 flex-col gap-1 text-[10px] text-slate-400">
+                    Dispatch note (optional)
+                    <input
+                      value={dispatchNotes}
+                      onChange={(event) => setDispatchNotes(event.target.value.slice(0, 1000))}
+                      maxLength={1000}
+                      placeholder="Additional location or response details"
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleDispatchGuard()}
+                    className="bg-red-600 hover:bg-red-500 text-white font-semibold text-xs px-4 py-2.5 rounded-xl shadow flex items-center space-x-1.5 transition-all"
+                  >
+                    <Radio className="w-4 h-4" />
+                    <span>Request {responderType}</span>
+                  </button>
+                </div>
+              )}
 
-              <button
-                onClick={() => onResolve(incident.id, resolutionNote, false)}
-                className="bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs px-4 py-2.5 rounded-xl shadow flex items-center space-x-1.5 transition-all"
-              >
-                <FileCheck className="w-4 h-4" />
-                <span>Mark Resolved</span>
-              </button>
+              {canResolve && !isClosed && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onResolve(incident.id, resolutionNote, false)}
+                    className="bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs px-4 py-2.5 rounded-xl shadow flex items-center space-x-1.5 transition-all"
+                  >
+                    <FileCheck className="w-4 h-4" />
+                    <span>Mark Resolved</span>
+                  </button>
 
-              <button
-                onClick={() => onResolve(incident.id, 'Verified false trigger by operator', true)}
-                className="bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs px-4 py-2.5 rounded-xl border border-slate-700 transition-all"
-              >
-                <span>Flag False Alarm</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => onResolve(incident.id, 'Verified false trigger by operator', true)}
+                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold text-xs px-4 py-2.5 rounded-xl border border-slate-700 transition-all"
+                  >
+                    <span>Flag False Alarm</span>
+                  </button>
+                </>
+              )}
             </div>
+            {actionError && <p role="alert" className="text-xs text-red-300">{actionError}</p>}
+            <p className="text-[10px] text-slate-500">Fall incidents default to Ambulance; weapons default to Police. A dispatcher will see the request in the shared queue. No external agency is contacted by this prototype.</p>
           </div>
 
         </div>

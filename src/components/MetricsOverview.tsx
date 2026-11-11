@@ -23,10 +23,12 @@ export const MetricsOverview: React.FC<MetricsOverviewProps> = ({ summary, onFil
     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
       
       {/* 1. Total Incidents */}
-      <div 
-        onClick={() => onFilterSeverity && onFilterSeverity('ALL')}
-        className={`bg-slate-900/90 border border-slate-800 hover:border-slate-700 rounded-xl p-4 shadow-sm transition-all group ${
-          onFilterSeverity ? 'cursor-pointer' : ''
+      <button
+        type="button"
+        disabled={!onFilterSeverity}
+        onClick={() => onFilterSeverity?.('ALL')}
+        className={`w-full text-left bg-slate-900/90 border border-slate-800 rounded-xl p-4 shadow-sm transition-all group ${
+          onFilterSeverity ? 'cursor-pointer hover:border-slate-700' : ''
         }`}
       >
         <div className="flex items-center justify-between">
@@ -47,7 +49,7 @@ export const MetricsOverview: React.FC<MetricsOverviewProps> = ({ summary, onFil
           <TrendingUp className="w-3.5 h-3.5 text-emerald-400" />
           <span>Real-time YOLOv8 & PoseNet logging</span>
         </div>
-      </div>
+      </button>
 
       {/* 2. Active Multi-Channel Alerts */}
       <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 shadow-sm">
