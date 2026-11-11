@@ -13,6 +13,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
+COPY models ./models
+COPY utils ./utils
 
 ENTRYPOINT ["python", "main.py"]
 CMD ["--webhook", "http://backend:3000/api/detections/webhook"]

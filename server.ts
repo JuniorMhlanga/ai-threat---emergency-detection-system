@@ -1510,8 +1510,8 @@ app.post("/api/dispatch", requireAuth, requirePermission('dispatch'), async (req
           requester_username: req.user.username,
           handler_username: null,
         };
-        auditLogs.unshift({ ...audit.rows[0], username: req.user.username });
         await client.query("COMMIT");
+        auditLogs.unshift({ ...audit.rows[0], username: req.user.username });
       } catch (error) {
         await client.query("ROLLBACK");
         throw error;
@@ -1605,8 +1605,8 @@ app.patch("/api/dispatch/:id", requireAuth, requirePermission('dispatch_manage')
           ...related.rows[0],
           handler_username: handler.rows[0]?.username ?? null,
         };
-        auditLogs.unshift({ ...audit.rows[0], username: req.user.username });
         await client.query("COMMIT");
+        auditLogs.unshift({ ...audit.rows[0], username: req.user.username });
       } catch (error) {
         await client.query("ROLLBACK");
         throw error;

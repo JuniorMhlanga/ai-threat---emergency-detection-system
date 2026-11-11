@@ -119,6 +119,11 @@ class ThreatDetectionEngine:
                 logging.error("Weapon model file does not exist: %s", resolved_model_path)
             else:
                 try:
+                    engine_package_path = str(Path(__file__).resolve().parent)
+                    if engine_package_path in sys.path:
+                        sys.path.remove(engine_package_path)
+                    sys.path.insert(0, engine_package_path)
+
                     from ultralytics import YOLO
                     self.yolo_model = YOLO(resolved_model_path)
                     self.yolo_backend = "ultralytics"
@@ -129,9 +134,6 @@ class ThreatDetectionEngine:
                         import yolov5
                         import torch
 
-                        legacy_package_path = str(Path(yolov5.__file__).resolve().parent)
-                        if legacy_package_path not in sys.path:
-                            sys.path.insert(0, legacy_package_path)
                         original_torch_load = torch.load
                         if "weights_only" in inspect.signature(torch.load).parameters:
                             def load_trusted_legacy_checkpoint(*args, **kwargs):
