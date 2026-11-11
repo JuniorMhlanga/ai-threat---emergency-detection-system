@@ -36,6 +36,7 @@ services:
       DB_NAME: ${POSTGRES_DB:-threat_detection_db}
       DB_USER: ${POSTGRES_USER:-threat_admin}
       DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      AI_STREAM_URL: http://ai_engine:8002
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Set WEBHOOK_SECRET in .env}
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
@@ -91,10 +92,12 @@ services:
     restart: always
     environment:
       WEBHOOK_URL: http://backend:3000/api/detections/webhook
-      AI_SOURCE: ${AI_SOURCE:-0}
+      AI_SOURCE: ${AI_SOURCE:-browser}
       CONF_THRESHOLD_WEAPON: "0.80"
       CONF_THRESHOLD_FALL: "0.80"
       CAMERA_ID: ${CAMERA_ID:-1}
+      AI_STREAM_HOST: 0.0.0.0
+      AI_STREAM_PORT: "8002"
       POSE_MODEL_PATH: /models/pose_landmarker_lite.task
       WEAPON_MODEL_PATH: ${WEAPON_MODEL_PATH:-/models/model.pt}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Set WEBHOOK_SECRET in .env}

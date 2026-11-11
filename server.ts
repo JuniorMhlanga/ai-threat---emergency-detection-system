@@ -10,7 +10,7 @@ import { Pool } from "pg";
 import { WebSocketServer, WebSocket } from "ws";
 import { createServer as createViteServer } from "vite";
 import twilio from "twilio";
-import { canAccess, ROLE_PERMISSIONS } from "./auth.js";
+import { canAccess, canBroadcastCamera, ROLE_PERMISSIONS } from "./auth.js";
 import {
   createSmtpTransport,
   getSmtpConfigurationError,
@@ -56,6 +56,7 @@ if (IS_PRODUCTION && INITIAL_ADMIN_PASSWORD &&
 }
 const GENAI_SERVICE_URL = (process.env.GENAI_SERVICE_URL || "http://127.0.0.1:8001").replace(/\/+$/, "");
 const GENAI_SERVICE_TOKEN = process.env.GENAI_SERVICE_TOKEN || "";
+const AI_STREAM_URL = (process.env.AI_STREAM_URL || "http://127.0.0.1:8002").replace(/\/+$/, "");
 const TWILIO_ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
 const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
 const TWILIO_STATUS_CALLBACK_URL = process.env.TWILIO_STATUS_CALLBACK_URL;
@@ -1026,6 +1027,71 @@ app.get("/api/cameras", requireAuth, requirePermission('cameras'), async (req, r
     res.status(500).json({ error: "Failed to read cameras from the configured database" });
   }
 });
+
+app.post(
+  "/api/cameras/:id/frame",
+  requireAuth,
+  requirePermission('cameras'),
+  express.raw({ type: "image/jpeg", limit: "1mb" }),
+  async (req, res) => {
+    if (!canBroadcastCamera(req.user.username)) {
+      return res.status(403).json({ error: "You do not have permission to broadcast a camera feed" });
+    }
+
+    const cameraId = Number(req.params.id);
+    if (!Number.isSafeInteger(cameraId) || cameraId < 1) {
+      return res.status(400).json({ error: "Camera ID must be a positive integer" });
+    }
+
+    const frame = req.body;
+    if (!Buffer.isBuffer(frame) || frame.length === 0) {
+      return res.status(400).json({ error: "A JPEG camera frame is required" });
+    }
+
+    try {
+      let camera: Camera | undefined;
+      if (pool) {
+        const result = await pool.query(
+          "SELECT id, location, stream_url, status, created_at FROM cameras WHERE id = $1",
+          [cameraId]
+        );
+        camera = result.rows[0];
+      } else {
+        camera = cameras.find((item) => item.id === cameraId);
+      }
+
+      if (!camera) {
+        return res.status(404).json({ error: `Camera ${cameraId} was not found` });
+      }
+      if (camera.status !== "active" || !camera.stream_url.startsWith("laptop://")) {
+        return res.status(409).json({ error: "This camera is not configured for an active browser feed" });
+      }
+
+      const aiResponse = await fetch(`${AI_STREAM_URL}/frame?camera_id=${cameraId}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${WEBHOOK_SECRET}`,
+          "Content-Type": "image/jpeg",
+        },
+        body: frame,
+        signal: AbortSignal.timeout(3000),
+      });
+      const responseBody = await aiResponse.json().catch(() => null);
+
+      if (!aiResponse.ok) {
+        console.error(`[AI Stream Error] Frame forwarding failed with status ${aiResponse.status}`);
+        return res.status(503).json({
+          error: responseBody?.error || "The AI engine could not process the camera frame",
+        });
+      }
+
+      return res.status(202).json({ accepted: true });
+    } catch (error) {
+      console.error("[AI Stream Error] Could not forward camera frame to the AI engine", error);
+      return res.status(503).json({ error: "The AI engine is unavailable; camera broadcast will retry" });
+    }
+  }
+);
 
 app.post("/api/cameras", requireAuth, requirePermission('cameras'), async (req, res) => {
   const { location, stream_url, status } = req.body;

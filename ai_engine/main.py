@@ -3,7 +3,7 @@
 =============================================================================
 AI Inference Engine for Real-Time Threat & Emergency Detection
 =============================================================================
-This module processes video feeds (RTSP stream or local MP4 files) frame-by-frame.
+This module processes configured video feeds or authenticated browser JPEG frames.
 It runs:
   1. The configured or bundled weapon model for weapon detection.
   2. PoseNet / MediaPipe pose analysis for Fall & Collapse detection.
@@ -21,8 +21,12 @@ import logging
 import argparse
 import re
 import threading
+import hmac
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import parse_qs, urlsplit
 import urllib.request
 import urllib.error
 from dotenv import load_dotenv
@@ -105,6 +109,7 @@ class ThreatDetectionEngine:
         self.mp = None
         self.last_detection_time = {}  # Cooldown to prevent spamming webhooks for same event
         self.cooldown_seconds = 8.0
+        self.inference_lock = threading.Lock()
 
         self.initialize_models()
 
@@ -301,7 +306,7 @@ class ThreatDetectionEngine:
                         }
         return None
 
-    def draw_annotations(self, frame, weapon_dets, fall_det):
+    def draw_annotations(self, frame, weapon_dets, fall_det, camera_id=None):
         """Annotates the OpenCV frame with bounding boxes, keypoints, and confidence text."""
         annotated = frame.copy()
         
@@ -322,13 +327,14 @@ class ThreatDetectionEngine:
             cv2.putText(annotated, label, (x1, max(y1 - 10, 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 165, 255), 2)
 
         # Status Overlay
-        status_text = f"CAM-{self.camera_id} AI ACTIVE | FPS: 29.8 | STATUS: MONITORED"
+        status_text = f"CAM-{camera_id or self.camera_id} AI ACTIVE | STATUS: MONITORED"
         cv2.putText(annotated, status_text, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
         return annotated
 
-    def send_webhook_alert(self, incident_type, model_name, conf, bbox, frame, metadata=None):
+    def send_webhook_alert(self, incident_type, model_name, conf, bbox, frame, metadata=None, camera_id=None):
         """Encodes evidence frame to Base64 and dispatches HTTP POST payload to Express Backend."""
-        event_key = f"{self.camera_id}_{incident_type}"
+        detection_camera_id = camera_id or self.camera_id
+        event_key = f"{detection_camera_id}_{incident_type}"
         now = time.time()
         
         # Check cooldown
@@ -346,7 +352,7 @@ class ThreatDetectionEngine:
         severity = "CRITICAL" if incident_type == "Weapon Detected" else "HIGH"
 
         payload = {
-            "camera_id": self.camera_id,
+            "camera_id": detection_camera_id,
             "incident_type": incident_type,
             "severity": severity,
             "model_name": model_name,
@@ -379,8 +385,47 @@ class ThreatDetectionEngine:
         # Dispatch on separate background thread to keep video processing non-blocking
         threading.Thread(target=_async_send, daemon=True).start()
 
+    def process_frame(self, frame, camera_id=None):
+        """Run detection on one frame and publish any resulting incidents."""
+        detection_camera_id = camera_id or self.camera_id
+        with self.inference_lock:
+            weapon_dets = self.detect_weapons_yolo(frame)
+            fall_det = self.detect_fall_posenet(frame)
+            annotated_frame = self.draw_annotations(frame, weapon_dets, fall_det, detection_camera_id)
+
+            for detection in weapon_dets:
+                self.send_webhook_alert(
+                    incident_type="Weapon Detected",
+                    model_name=self.weapon_model_name,
+                    conf=detection["conf"],
+                    bbox=detection["bbox"],
+                    frame=annotated_frame,
+                    metadata={"label": detection["label"]},
+                    camera_id=detection_camera_id,
+                )
+
+            if fall_det:
+                self.send_webhook_alert(
+                    incident_type="Fall/Collapse",
+                    model_name="PoseNet-FallDetect",
+                    conf=fall_det["conf"],
+                    bbox=fall_det["bbox"],
+                    frame=annotated_frame,
+                    metadata=fall_det.get("metadata", {}),
+                    camera_id=detection_camera_id,
+                )
+
+        return {
+            "weapon_detections": len(weapon_dets),
+            "fall_detected": fall_det is not None,
+        }
+
     def process_stream(self):
         """Main loop ingesting stream frames, running inference, and publishing alerts."""
+        if self.stream_source == "browser":
+            logging.info("Waiting for authenticated browser camera frames.")
+            return
+
         logging.info(f"Starting Video Stream Processing on source: {self.stream_source}")
         
         cap = cv2.VideoCapture(self.stream_source)
@@ -402,44 +447,87 @@ class ThreatDetectionEngine:
             frame_count += 1
             # Perform AI inference every N frames to conserve GPU/CPU
             if frame_count % 3 == 0:
-                weapon_dets = self.detect_weapons_yolo(frame)
-                fall_det = self.detect_fall_posenet(frame)
-
-                # Annotate
-                annotated_frame = self.draw_annotations(frame, weapon_dets, fall_det)
-
-                # Process Weapon Detections
-                for w_det in weapon_dets:
-                    self.send_webhook_alert(
-                        incident_type="Weapon Detected",
-                        model_name=self.weapon_model_name,
-                        conf=w_det["conf"],
-                        bbox=w_det["bbox"],
-                        frame=annotated_frame,
-                        metadata={"label": w_det["label"]}
-                    )
-
-                # Process Fall Detection
-                if fall_det:
-                    self.send_webhook_alert(
-                        incident_type="Fall/Collapse",
-                        model_name="PoseNet-FallDetect",
-                        conf=fall_det["conf"],
-                        bbox=fall_det["bbox"],
-                        frame=annotated_frame,
-                        metadata=fall_det.get("metadata", {})
-                    )
+                self.process_frame(frame)
 
             time.sleep(0.03)  # Maintain ~30 FPS frame cadence
 
         cap.release()
         logging.info("Stream processing terminated cleanly.")
 
+
+class AIFrameRequestHandler(BaseHTTPRequestHandler):
+    def __init__(self, request, client_address, server, engine):
+        self.engine = engine
+        super().__init__(request, client_address, server)
+
+    def _respond(self, status, payload):
+        response = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+    def do_POST(self):
+        parsed_url = urlsplit(self.path)
+        if parsed_url.path != "/frame":
+            self._respond(404, {"error": "Endpoint not found"})
+            return
+
+        authorization = self.headers.get("Authorization", "")
+        token = authorization[7:] if authorization.startswith("Bearer ") else ""
+        if not hmac.compare_digest(token, WEBHOOK_SECRET):
+            self._respond(401, {"error": "Authentication required"})
+            return
+
+        content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if content_type != "image/jpeg":
+            self._respond(415, {"error": "A JPEG frame is required"})
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._respond(400, {"error": "Invalid content length"})
+            return
+        if content_length < 1 or content_length > 1024 * 1024:
+            self._respond(413, {"error": "Frame must be between 1 byte and 1 MB"})
+            return
+
+        camera_ids = parse_qs(parsed_url.query).get("camera_id", [])
+        if len(camera_ids) != 1 or not camera_ids[0].isdigit() or int(camera_ids[0]) < 1:
+            self._respond(400, {"error": "A positive camera_id is required"})
+            return
+
+        frame_bytes = self.rfile.read(content_length)
+        if len(frame_bytes) != content_length:
+            self._respond(400, {"error": "Incomplete camera frame"})
+            return
+
+        frame = cv2.imdecode(np.frombuffer(frame_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            self._respond(400, {"error": "Invalid JPEG camera frame"})
+            return
+
+        try:
+            result = self.engine.process_frame(frame, int(camera_ids[0]))
+        except Exception:
+            logging.exception("Browser camera frame inference failed")
+            self._respond(500, {"error": "AI inference failed for this camera frame"})
+            return
+        self._respond(200, result)
+
+    def log_message(self, format, *args):
+        return
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="AI Threat & Emergency Detection Inference Engine")
     parser.add_argument("--source", default=DEFAULT_SOURCE, help="RTSP stream URL (rtsp://...) or local video file path or camera index")
     parser.add_argument("--webhook", default=DEFAULT_WEBHOOK_URL, help="Express Backend Webhook Endpoint")
     parser.add_argument("--camera_id", type=int, default=CAMERA_ID, help="Camera ID in Postgres database")
+    parser.add_argument("--stream-host", default=os.getenv("AI_STREAM_HOST", "127.0.0.1"), help="Private browser-frame listener bind address")
+    parser.add_argument("--stream-port", type=int, default=int(os.getenv("AI_STREAM_PORT", "8002")), help="Browser-frame listener port")
     parser.add_argument("--check-model", action="store_true", help="Load the weapon model and run a test-frame inference, then exit")
     args = parser.parse_args()
 
@@ -463,8 +551,20 @@ if __name__ == "__main__":
             len(detections),
         )
         raise SystemExit(0)
+
+    stream_server = ThreadingHTTPServer(
+        (args.stream_host, args.stream_port),
+        partial(AIFrameRequestHandler, engine=engine),
+    )
+    stream_server.daemon_threads = True
+    stream_thread = threading.Thread(target=engine.process_stream, daemon=True)
+    stream_thread.start()
+    logging.info("Browser camera frame receiver listening on %s:%s", args.stream_host, args.stream_port)
     try:
-        engine.process_stream()
+        stream_server.serve_forever()
     except KeyboardInterrupt:
         logging.info("Shutting down AI engine on user signal...")
         engine.is_running = False
+    finally:
+        stream_server.server_close()
+        stream_thread.join(timeout=3)

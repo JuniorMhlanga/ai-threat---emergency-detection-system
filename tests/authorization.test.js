@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ROLE_PERMISSIONS, canAccess } from '../auth.js';
+import { ROLE_PERMISSIONS, canAccess, canBroadcastCamera } from '../auth.js';
 
 test('super admin has all permissions', () => {
   assert.ok(canAccess(1, 'dashboard'));
@@ -53,4 +53,12 @@ test('role permissions are defined for supported roles', () => {
     'acknowledge',
     'resolve',
   ]);
+});
+
+test('only admin and officer_john can broadcast a browser camera', () => {
+  assert.equal(canBroadcastCamera('admin'), true);
+  assert.equal(canBroadcastCamera('officer_john'), true);
+  assert.equal(canBroadcastCamera('ADMIN'), true);
+  assert.equal(canBroadcastCamera('dispatcher_sara'), false);
+  assert.equal(canBroadcastCamera('auditor_lee'), false);
 });

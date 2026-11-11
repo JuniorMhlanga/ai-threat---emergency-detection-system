@@ -9,7 +9,7 @@ import { AiSimulationPanel } from './components/AiSimulationPanel';
 import { AuditLogView } from './components/AuditLogView';
 import { DispatchQueue } from './components/DispatchQueue';
 import { User, Camera, Incident, AuditLog, DashboardSummary, DispatchRequest, DispatchStatus, ResponderType } from './types';
-import { canAccess } from '../auth.js';
+import { canAccess, canBroadcastCamera } from '../auth.js';
 import { FileDown, Printer, ShieldAlert } from 'lucide-react';
 import { createIncidentReportCsv, createIncidentReportHtml } from './reportExport';
 
@@ -22,6 +22,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs'>('dashboard');
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [cameras, setCameras] = useState<Camera[]>([]);
+  const [broadcastCameraStream, setBroadcastCameraStream] = useState<MediaStream | null>(null);
+  const [cameraBroadcastMessage, setCameraBroadcastMessage] = useState<string | null>(null);
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [dispatchRequests, setDispatchRequests] = useState<DispatchRequest[]>([]);
   const [dismissedAlertIds, setDismissedAlertIds] = useState<Set<number>>(new Set());
@@ -57,6 +59,10 @@ export default function App() {
   };
 
   const visibleTabs = currentUser ? getVisibleTabs(currentUser.role_id) : ['dashboard'];
+  const canBroadcastCurrentCamera = currentUser ? canBroadcastCamera(currentUser.username) : false;
+  const broadcastCameraId = cameras.find(
+    (camera) => camera.status === 'active' && camera.stream_url.startsWith('laptop://')
+  )?.id ?? null;
 
   useEffect(() => {
     if (!currentUser) return;
@@ -168,6 +174,141 @@ export default function App() {
       ws.close();
     };
   }, [currentUser, accessToken]);
+
+  useEffect(() => {
+    if (!canBroadcastCurrentCamera || !accessToken) {
+      setBroadcastCameraStream(null);
+      setCameraBroadcastMessage(null);
+      return;
+    }
+
+    if (!broadcastCameraId) {
+      setCameraBroadcastMessage('No active laptop camera is configured for AI monitoring.');
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraBroadcastMessage('This browser cannot access a camera. Use localhost or HTTPS and a supported browser.');
+      return;
+    }
+
+    let active = true;
+    let stream: MediaStream | null = null;
+    setCameraBroadcastMessage('Waiting for camera permission...');
+
+    navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'user' } },
+      audio: false,
+    }).then((cameraStream) => {
+      if (!active) {
+        cameraStream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      stream = cameraStream;
+      setBroadcastCameraStream(cameraStream);
+      setCameraBroadcastMessage(`Camera ${broadcastCameraId} is starting its AI broadcast...`);
+    }).catch((error: unknown) => {
+      if (!active) return;
+      setCameraBroadcastMessage(
+        error instanceof Error ? `Camera access failed: ${error.message}` : 'Camera access failed.'
+      );
+    });
+
+    return () => {
+      active = false;
+      stream?.getTracks().forEach((track) => track.stop());
+      setBroadcastCameraStream(null);
+    };
+  }, [canBroadcastCurrentCamera, accessToken, broadcastCameraId]);
+
+  useEffect(() => {
+    if (!canBroadcastCurrentCamera || !accessToken || !broadcastCameraStream || !broadcastCameraId) return;
+
+    const video = document.createElement('video');
+    video.srcObject = broadcastCameraStream;
+    video.muted = true;
+    video.playsInline = true;
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    if (!context) {
+      setCameraBroadcastMessage('Unable to prepare camera frames for AI detection.');
+      return;
+    }
+
+    let active = true;
+    let sendingFrame = false;
+    let retryAfter = 0;
+    let intervalId: number | null = null;
+    const uploadFrame = () => {
+      if (!active || sendingFrame || Date.now() < retryAfter ||
+        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+        !video.videoWidth || !video.videoHeight) return;
+
+      sendingFrame = true;
+      const width = Math.min(video.videoWidth, 640);
+      canvas.width = width;
+      canvas.height = Math.max(1, Math.round(video.videoHeight * width / video.videoWidth));
+      try {
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      } catch (error) {
+        sendingFrame = false;
+        setCameraBroadcastMessage(
+          error instanceof Error ? `Unable to capture a camera frame: ${error.message}` : 'Unable to capture a camera frame.'
+        );
+        return;
+      }
+      canvas.toBlob((frame) => {
+        if (!frame || !active) {
+          sendingFrame = false;
+          return;
+        }
+
+        void fetch(`/api/cameras/${broadcastCameraId}/frame`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'image/jpeg',
+          },
+          body: frame,
+        }).then(async (response) => {
+          if (!response.ok) {
+            const result = await response.json().catch(() => null);
+            throw new Error(result?.error || `AI engine returned ${response.status}`);
+          }
+          setCameraBroadcastMessage(`Camera ${broadcastCameraId} is broadcasting to the AI engine.`);
+        }).catch((error: unknown) => {
+          if (active) {
+            retryAfter = Date.now() + 3000;
+            setCameraBroadcastMessage(
+              error instanceof Error ? `AI camera broadcast failed: ${error.message}` : 'AI camera broadcast failed.'
+            );
+          }
+        }).finally(() => {
+          sendingFrame = false;
+        });
+      }, 'image/jpeg', 0.72);
+    };
+
+    video.play().then(() => {
+      if (!active) return;
+      setCameraBroadcastMessage(`Connecting camera ${broadcastCameraId} to the AI engine...`);
+      intervalId = window.setInterval(uploadFrame, 200);
+    }).catch((error: unknown) => {
+      if (active) {
+        setCameraBroadcastMessage(
+          error instanceof Error ? `Camera playback failed: ${error.message}` : 'Camera playback failed.'
+        );
+      }
+    });
+
+    return () => {
+      active = false;
+      if (intervalId !== null) window.clearInterval(intervalId);
+      video.pause();
+      video.srcObject = null;
+    };
+  }, [canBroadcastCurrentCamera, accessToken, broadcastCameraStream, broadcastCameraId]);
 
   const handleLogin = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -688,6 +829,8 @@ export default function App() {
                 cameras={cameras}
                 recentIncidents={incidents}
                 onSimulateDetection={hasAccess('ai_lab') ? handleCameraTestDetection : undefined}
+                laptopCameraStream={canBroadcastCurrentCamera ? broadcastCameraStream : undefined}
+                laptopCameraError={canBroadcastCurrentCamera ? cameraBroadcastMessage : undefined}
               />
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
                 <h3 className="text-sm font-bold text-slate-200">Opened incidents</h3>
@@ -769,6 +912,8 @@ export default function App() {
               cameras={cameras}
               recentIncidents={incidents}
               onSimulateDetection={hasAccess('ai_lab') ? handleCameraTestDetection : undefined}
+              laptopCameraStream={canBroadcastCurrentCamera ? broadcastCameraStream : undefined}
+              laptopCameraError={canBroadcastCurrentCamera ? cameraBroadcastMessage : undefined}
             />
           </div>
 
@@ -1010,6 +1155,12 @@ export default function App() {
         </div>
       )}
 
+      {canBroadcastCurrentCamera && cameraBroadcastMessage && (
+        <div role="status" className="border-b border-blue-800 bg-blue-950/70 px-4 py-2 text-xs text-blue-200">
+          {cameraBroadcastMessage}
+        </div>
+      )}
+
       {incidentActionError && (
         <div role="alert" className="flex items-center justify-between gap-4 border-b border-red-800 bg-red-950 px-4 py-2 text-xs text-red-200">
           <span>{incidentActionError}</span>
@@ -1040,6 +1191,8 @@ export default function App() {
               cameras={cameras}
               recentIncidents={incidents}
               onSimulateDetection={hasAccess('ai_lab') ? handleCameraTestDetection : undefined}
+              laptopCameraStream={canBroadcastCurrentCamera ? broadcastCameraStream : undefined}
+              laptopCameraError={canBroadcastCurrentCamera ? cameraBroadcastMessage : undefined}
             />
           </div>
         )}

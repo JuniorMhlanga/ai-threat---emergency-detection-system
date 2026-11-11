@@ -18,21 +18,28 @@ interface CameraGridProps {
   recentIncidents: Incident[];
   onSimulateDetection?: (cameraId: number, type: 'Weapon Detected' | 'Fall/Collapse') => void;
   onOpenCameraModal?: (camera: Camera) => void;
+  laptopCameraStream?: MediaStream | null;
+  laptopCameraError?: string | null;
 }
 
 export const CameraGrid: React.FC<CameraGridProps> = ({
   cameras,
   recentIncidents,
   onSimulateDetection,
-  onOpenCameraModal
+  onOpenCameraModal,
+  laptopCameraStream: providedLaptopCameraStream,
+  laptopCameraError: providedLaptopCameraError,
 }) => {
   const [fullscreenCam, setFullscreenCam] = useState<Camera | null>(null);
   const [selectedCamId, setSelectedCamId] = useState<number | null>(cameras[0]?.id ?? null);
-  const [laptopCameraStream, setLaptopCameraStream] = useState<MediaStream | null>(null);
-  const [laptopCameraError, setLaptopCameraError] = useState<string | null>(null);
+  const [localLaptopCameraStream, setLocalLaptopCameraStream] = useState<MediaStream | null>(null);
+  const [localLaptopCameraError, setLocalLaptopCameraError] = useState<string | null>(null);
   const liveVideoRef = React.useRef<HTMLVideoElement | null>(null);
   const fullscreenVideoRef = React.useRef<HTMLVideoElement | null>(null);
   const hasLaptopCamera = cameras.some((camera) => camera.stream_url.startsWith('laptop://'));
+  const managesLaptopCamera = providedLaptopCameraStream === undefined;
+  const laptopCameraStream = managesLaptopCamera ? localLaptopCameraStream : providedLaptopCameraStream;
+  const laptopCameraError = managesLaptopCamera ? localLaptopCameraError : providedLaptopCameraError;
 
   React.useEffect(() => {
     if (!cameras.length) {
@@ -48,10 +55,10 @@ export const CameraGrid: React.FC<CameraGridProps> = ({
   const currentCamera = cameras.find((cam) => cam.id === selectedCamId) ?? cameras[0] ?? null;
 
   React.useEffect(() => {
-    if (!hasLaptopCamera) return;
+    if (!hasLaptopCamera || !managesLaptopCamera) return;
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      setLaptopCameraError('This browser cannot access a camera. Use localhost or HTTPS and a supported browser.');
+      setLocalLaptopCameraError('This browser cannot access a camera. Use localhost or HTTPS and a supported browser.');
       return;
     }
 
@@ -105,12 +112,12 @@ export const CameraGrid: React.FC<CameraGridProps> = ({
           return;
         }
 
-        setLaptopCameraStream(stream);
-        setLaptopCameraError(null);
+        setLocalLaptopCameraStream(stream);
+        setLocalLaptopCameraError(null);
       } catch (error) {
         stream?.getTracks().forEach((track) => track.stop());
         stream = null;
-        setLaptopCameraError(error instanceof Error ? error.message : 'Unable to access the laptop camera.');
+        setLocalLaptopCameraError(error instanceof Error ? error.message : 'Unable to access the laptop camera.');
       }
     };
 
@@ -119,9 +126,9 @@ export const CameraGrid: React.FC<CameraGridProps> = ({
     return () => {
       active = false;
       stream?.getTracks().forEach((track) => track.stop());
-      setLaptopCameraStream(null);
+      setLocalLaptopCameraStream(null);
     };
-  }, [hasLaptopCamera]);
+  }, [hasLaptopCamera, managesLaptopCamera]);
 
   React.useEffect(() => {
     const liveVideo = liveVideoRef.current;

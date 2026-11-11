@@ -1,6 +1,12 @@
+import json
 import sys
+import threading
 import unittest
-from unittest.mock import patch
+import urllib.error
+import urllib.request
+from functools import partial
+from http.server import ThreadingHTTPServer
+from unittest.mock import Mock, patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -8,11 +14,14 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ai_engine"))
 from main import (
+    AIFrameRequestHandler,
     DEFAULT_WEAPON_MODEL_PATH,
     ThreatDetectionEngine,
+    WEBHOOK_SECRET,
     configured_weapon_model_path,
     resolve_model_path,
     supported_weapon_labels,
+    cv2,
 )
 
 
@@ -113,6 +122,90 @@ class PoseDetectionTests(unittest.TestCase):
         self.assertIsNotNone(detection)
         self.assertEqual(detection["label"], "Fall/Collapse")
         self.assertGreater(engine.pose_model.timestamp_ms, 0)
+
+
+class FrameProcessingTests(unittest.TestCase):
+    def test_browser_frame_uses_the_requested_camera_id(self):
+        engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
+        engine.inference_lock = threading.Lock()
+        engine.weapon_model_name = "test-model"
+        engine.detect_weapons_yolo = Mock(return_value=[{
+            "label": "Pistol",
+            "conf": 0.95,
+            "bbox": [10, 20, 30, 40],
+        }])
+        engine.detect_fall_posenet = Mock(return_value=None)
+        engine.draw_annotations = Mock(side_effect=lambda frame, weapons, fall, camera_id: frame)
+        engine.send_webhook_alert = Mock()
+        frame = np.zeros((64, 64, 3), dtype=np.uint8)
+
+        result = engine.process_frame(frame, camera_id=7)
+
+        self.assertEqual(result, {"weapon_detections": 1, "fall_detected": False})
+        engine.draw_annotations.assert_called_once_with(frame, engine.detect_weapons_yolo.return_value, None, 7)
+        engine.send_webhook_alert.assert_called_once()
+        self.assertEqual(engine.send_webhook_alert.call_args.kwargs["camera_id"], 7)
+
+    def test_browser_source_waits_for_uploaded_frames(self):
+        engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
+        engine.stream_source = "browser"
+
+        with patch("main.cv2.VideoCapture") as video_capture:
+            engine.process_stream()
+
+        video_capture.assert_not_called()
+
+
+class FrameReceiverTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = Mock()
+        self.engine.process_frame.return_value = {"weapon_detections": 0, "fall_detected": False}
+        self.server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            partial(AIFrameRequestHandler, engine=self.engine),
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+    def test_frame_receiver_authenticates_and_passes_camera_id_to_inference(self):
+        encoded, jpeg = cv2.imencode(".jpg", np.zeros((32, 32, 3), dtype=np.uint8))
+        self.assertTrue(encoded)
+        endpoint = f"http://127.0.0.1:{self.server.server_port}/frame?camera_id=7"
+
+        unauthenticated_request = urllib.request.Request(
+            endpoint,
+            data=jpeg.tobytes(),
+            headers={"Content-Type": "image/jpeg"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(unauthenticated_request, timeout=2)
+            self.fail("Unauthenticated frame request should be rejected")
+        except urllib.error.HTTPError as error:
+            self.assertEqual(error.code, 401)
+            error.close()
+
+        authenticated_request = urllib.request.Request(
+            endpoint,
+            data=jpeg.tobytes(),
+            headers={
+                "Authorization": f"Bearer {WEBHOOK_SECRET}",
+                "Content-Type": "image/jpeg",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(authenticated_request, timeout=2) as response:
+            result = json.loads(response.read())
+
+        self.assertEqual(result, {"weapon_detections": 0, "fall_detected": False})
+        frame, camera_id = self.engine.process_frame.call_args.args
+        self.assertEqual(frame.shape, (32, 32, 3))
+        self.assertEqual(camera_id, 7)
 
 
 if __name__ == "__main__":

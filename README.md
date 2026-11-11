@@ -6,8 +6,8 @@ A prototype security-monitoring application that combines a React dashboard, an 
 
 Core Capabilities
 
-- Camera viewing: The browser can display the local webcam for seeded `laptop://default` camera entries. Other camera URLs are not played by the current browser UI; a browser-compatible stream integration (such as WebRTC or HLS) is needed to display them.
-- AI detection: The Python engine can process a configured video source. The bundled `models/model.pt` has `pistol`, `rifle`, and `shotgun` labels and loads using the matching YOLOv7 architecture vendored under `ai_engine/models` and `ai_engine/utils`. A successful load does not establish weapon-detection accuracy; see [AI engine setup and verification](#ai-engine-setup-and-verification).
+- Camera viewing: The browser can display the local webcam for seeded `laptop://default` camera entries. On login, `admin` and `officer_john` are prompted to allow camera access; with permission, the first active laptop camera sends JPEG frames to the AI engine. Other camera URLs are not played by the current browser UI; a browser-compatible stream integration (such as WebRTC or HLS) is needed to display them.
+- AI detection: The Python engine can process a configured video source or the authenticated browser-camera frames supplied by `admin` and `officer_john`. The bundled `models/model.pt` has `pistol`, `rifle`, and `shotgun` labels and loads using the matching YOLOv7 architecture vendored under `ai_engine/models` and `ai_engine/utils`. A successful load does not establish weapon-detection accuracy; see [AI engine setup and verification](#ai-engine-setup-and-verification).
 - Incident management: Detection webhook events can be stored in PostgreSQL (or temporary in-memory mode), reviewed, acknowledged, and resolved as false alarms or incidents. Manual test detections are simulations, not AI predictions.
 - Live dashboard updates: The backend broadcasts incident and camera events over WebSockets after validating the user's dashboard permission.
 - Evidence and audit: Detection payloads may include an evidence frame. Incident actions and selected system events are recorded in the audit log.
@@ -19,7 +19,7 @@ Core Capabilities
 
 Operational Architecture
 
-1. Video input: The Python engine reads its configured local camera, video file, or reachable stream. The source must be configured separately from the dashboard camera list.
+1. Video input: The Python engine reads its configured local camera, video file, or reachable stream. In browser mode, authenticated `admin` and `officer_john` sessions stream the first active `laptop://` camera's frames to its private frame receiver. Browser camera access requires explicit permission and localhost or HTTPS.
 2. Detection event: Weapon detections use supported weapon labels from the configured model; fall detections use a pose-based heuristic. The AI Lab and camera test buttons can also create simulated detections.
 3. Incident recording: The backend validates the camera reference and stores incident, detection, evidence, and alert records in PostgreSQL when configured.
 4. Dashboard update: WebSockets notify connected dashboards of new incidents and status changes.
@@ -44,9 +44,9 @@ This starts:
 - PostgreSQL database on port `5432` with the required schema and seed data.
 - Application server on port `3000`.
 - Private Python 3.14 GenAI service for authenticated Review Lab media analysis.
-- Python AI service. For actual inference, set `AI_SOURCE` to a source reachable from the container and make sure `CAMERA_ID` matches a database camera. The default camera index `0` refers to a camera inside the container, not the Windows host, and may not be available.
+- Python AI service. It defaults to browser-fed mode, where authorized `admin` and `officer_john` sessions stream their permitted camera frames to the engine. To use a separate source instead, set `AI_SOURCE` to a source reachable from the container and make sure `CAMERA_ID` matches a database camera. A camera index such as `0` refers to a camera inside the container, not the Windows host, and may not be available.
 
-The Compose stack starting successfully does not by itself confirm that the AI source is open, the model loaded, or detection is working. Check the `ai_engine` container logs for model and video-source errors.
+The Compose stack starting successfully does not by itself confirm that the model loaded or detection is working. Check the `ai_engine` container logs for model errors and the dashboard's camera-broadcast status before relying on live detections.
 
 Access the platform at: `http://localhost:3000`
 
@@ -188,7 +188,7 @@ Start the backend in one PowerShell window using `npm run dev`. In a second wind
 
 Set `AI_SOURCE` and `CAMERA_ID` in `.env`. For a network camera, set `AI_SOURCE` to its RTSP URL; for a local Python run, it can be a camera index or local video path. In Docker Compose, use a reachable RTSP URL; a camera index such as `0` refers to a camera inside the container, not the Windows host. `CAMERA_ID` must match an existing camera record in the database. You can override `AI_SOURCE` with `--source`.
 
-The browser's `laptop://default` preview does not send its webcam frames to the Python engine. For webcam inference on Windows, run the engine directly on the host with `AI_SOURCE=0` and a matching `CAMERA_ID`, then grant camera permission to the Python process. Verify that the feed opens and frames are processed in the engine logs before checking incidents in the dashboard.
+The browser-camera broadcast is enabled only for `admin` and `officer_john`. After login, allow browser camera access; the dashboard shows whether frames are reaching the AI engine. The first active camera configured with a `laptop://` URL is used. When running locally, the AI engine must be running alongside the backend, use the same `WEBHOOK_SECRET`, and listen on `AI_STREAM_HOST`/`AI_STREAM_PORT` (defaults: `127.0.0.1:8002`); the backend forwards frames to `AI_STREAM_URL` (default: `http://127.0.0.1:8002`). `AI_SOURCE=browser` leaves camera capture to the browser; set `AI_SOURCE` to an RTSP URL, video file, or local camera index to keep using a separately configured source. Avoid opening the same physical webcam in both browser and Python capture modes.
 
 The supplied `models/model.pt` checkpoint contains the weapon classes `pistol`, `rifle`, and `shotgun`. It was saved with the YOLOv7 architecture, including `MP`, `SPPCSPC`, `RepConv`, `ImplicitA`, `ImplicitM`, and `IDetect`. The matching model and utility modules from WongKinYiu/yolov7 revision `a207844b1ce82d204ab36d87d496728d3d2348e7` are vendored under `ai_engine/models` and `ai_engine/utils`; their GPL-3.0 license is included at `ai_engine/models/YOLOV7-LICENSE.md`. Run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model` to load the checkpoint and run test-frame inference. A passing check verifies compatibility and execution, not weapon-detection accuracy. PyTorch `.pt` checkpoints can contain executable Python objects, so load only trusted files.
 
@@ -241,6 +241,7 @@ Camera Management
 - `GET /api/cameras`: Retrieves configured monitoring feeds.
 - `POST /api/cameras`: Registers a new camera source.
 - `PATCH /api/cameras/:id`: Updates camera operational status and health.
+- `POST /api/cameras/:id/frame`: For authorized `admin` and `officer_john` sessions, forwards one JPEG frame from an active `laptop://` camera to the private AI engine receiver. Frames are transient; detections and evidence are recorded through the existing detection webhook.
 
 Incident Handling
 - `GET /api/incidents`: Retrieves incident records with filtering options.
@@ -290,7 +291,7 @@ The Python tests cover mocked weapon-model result handling and the fall-detectio
 
 ## Demo and deployment limitations
 
-- Replace seeded `laptop://default` camera entries with your approved sources. The browser camera viewer is a local webcam preview, not a CCTV stream gateway.
+- Replace seeded `laptop://default` camera entries with your approved sources. Browser broadcast uses the local webcam of a logged-in `admin` or `officer_john`; it does not connect to physical CCTV feeds on its own.
 - Use a reachable video source for AI inference and a matching `CAMERA_ID`. Configure a separate stream bridge if you need RTSP displayed in the browser.
 - Label manual AI Lab and camera test events as simulations.
 - Dispatch requests are stored and routed to the in-app dispatcher queue, but do not contact real Police/Ambulance services; integrate and verify an approved external system before operational use.
