@@ -14,6 +14,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
     const matchesSearch =
       log.action.toLowerCase().includes(searchTerm.toLowerCase()) ||
       log.details.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      String(log.incident_id ?? '').includes(searchTerm) ||
       (log.username && log.username.toLowerCase().includes(searchTerm.toLowerCase()));
 
     const matchesAction = actionFilter === 'ALL' || log.action === actionFilter;
@@ -61,6 +62,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
             <tr className="bg-slate-950/80 text-slate-400 font-semibold border-b border-slate-800">
               <th className="py-3 px-4">Log ID</th>
               <th className="py-3 px-4">User</th>
+              <th className="py-3 px-4">Incident</th>
               <th className="py-3 px-4">Action</th>
               <th className="py-3 px-4">Details</th>
               <th className="py-3 px-4">Timestamp</th>
@@ -69,7 +71,7 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
           <tbody className="divide-y divide-slate-800/60">
             {filtered.length === 0 ? (
               <tr>
-                <td colSpan={5} className="text-center py-10 text-slate-500">
+                <td colSpan={6} className="text-center py-10 text-slate-500">
                   <div className="flex flex-col items-center justify-center gap-2">
                     <FileText className="w-6 h-6 text-slate-600" />
                     <div className="text-sm font-medium text-slate-300">No audit records match the current search.</div>
@@ -85,6 +87,10 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({ logs }) => {
                   <td className="py-3 px-4 font-semibold text-slate-200 flex items-center space-x-1.5">
                     <User className="w-3.5 h-3.5 text-slate-400" />
                     <span>{log.username || 'System Engine'}</span>
+                  </td>
+
+                  <td className="py-3 px-4 font-mono text-slate-400">
+                    {log.incident_id ? `#${log.incident_id}` : '-'}
                   </td>
 
                   <td className="py-3 px-4 font-mono font-bold text-blue-400">{log.action}</td>

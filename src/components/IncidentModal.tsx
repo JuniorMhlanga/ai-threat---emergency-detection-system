@@ -13,7 +13,7 @@ import {
   Building,
   UserCheck
 } from 'lucide-react';
-import { Incident, ResponderType } from '../types';
+import { Incident, IncidentTimelineEvent, ResponderType } from '../types';
 
 interface IncidentModalProps {
   incident: Incident | null;
@@ -24,6 +24,9 @@ interface IncidentModalProps {
   canAcknowledge: boolean;
   canResolve: boolean;
   canDispatch: boolean;
+  timeline: IncidentTimelineEvent[];
+  timelineLoading: boolean;
+  timelineError?: string | null;
   actionError?: string | null;
 }
 
@@ -36,6 +39,9 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
   canAcknowledge,
   canResolve,
   canDispatch,
+  timeline,
+  timelineLoading,
+  timelineError,
   actionError
 }) => {
   const [resolutionNote, setResolutionNote] = useState('');
@@ -55,12 +61,13 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
   const detection = incident.detection;
   const isUnack = incident.response_status === 'unacknowledged';
   const isClosed = incident.response_status === 'resolved' || incident.response_status === 'false_alarm';
-
-  const statusTimeline = [
-    { label: 'Logged', time: incident.timestamp, active: true },
-    ...(incident.acknowledged_at ? [{ label: 'Acknowledged', time: incident.acknowledged_at, active: incident.response_status !== 'unacknowledged' }] : []),
-    ...(incident.response_status === 'resolved' || incident.response_status === 'false_alarm' ? [{ label: 'Closed', time: incident.acknowledged_at || incident.timestamp, active: true }] : []),
-  ];
+  const hasOpenDispatch = Boolean(
+    incident.dispatch_status && !['completed', 'cancelled'].includes(incident.dispatch_status),
+  );
+  const canRequestDispatch = canDispatch
+    && !isClosed
+    && ['acknowledged', 'pending'].includes(incident.response_status)
+    && !hasOpenDispatch;
 
   const handleDispatchGuard = async () => {
     if (await onDispatch(incident.id, responderType, dispatchNotes)) {
@@ -115,7 +122,7 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
           {dispatchSuccess && (
             <div className="p-3 bg-emerald-950/90 border border-emerald-800 text-emerald-300 rounded-xl text-xs flex items-center space-x-2 animate-bounce">
               <UserCheck className="w-5 h-5 text-emerald-400" />
-              <span>{responderType} request recorded in the dispatch queue for dispatcher follow-up.</span>
+              <span>{responderType} request queued for dispatcher follow-up. No external agency has been contacted.</span>
             </div>
           )}
 
@@ -178,7 +185,7 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
                   </div>
                   <div>
                     <span className="block text-[10px] text-slate-500 uppercase">Response Status</span>
-                    <span className="font-bold uppercase text-amber-400">{incident.response_status}</span>
+                    <span className="font-bold uppercase text-amber-400">{incident.response_status.replace('_', ' ')}</span>
                   </div>
                 </div>
 
@@ -195,16 +202,36 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
           </div>
 
           <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-4">
-            <h4 className="text-xs font-bold uppercase tracking-[0.2em] text-slate-300">Case timeline</h4>
-            <div className="mt-3 grid gap-3 md:grid-cols-3">
-              {statusTimeline.map((entry) => (
-                <div key={`${entry.label}-${entry.time}`} className="rounded-lg border border-slate-800 bg-slate-900 p-3">
-                  <div className="text-[10px] uppercase tracking-[0.18em] text-slate-500">{entry.label}</div>
-                  <div className="mt-2 text-sm font-semibold text-slate-100">{new Date(entry.time).toLocaleString()}</div>
-                </div>
-              ))}
+            <h4 className="text-xs font-bold uppercase tracking-[0.2em] text-slate-300">Incident timeline</h4>
+            {timelineLoading ? (
+              <p className="mt-3 text-xs text-slate-400">Loading incident history...</p>
+            ) : timelineError ? (
+              <p role="alert" className="mt-3 text-xs text-red-300">{timelineError}</p>
+            ) : timeline.length === 0 ? (
+              <p className="mt-3 text-xs text-slate-500">No timeline events are available for this incident.</p>
+            ) : (
+              <ol className="mt-3 space-y-3">
+                {timeline.map((event) => (
+                  <li key={`${event.id}-${event.timestamp}`} className="border-l-2 border-slate-700 pl-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-sky-300">
+                        {event.action.replace(/_/g, ' ')}
+                      </span>
+                      <time className="text-[10px] font-mono text-slate-500">{new Date(event.timestamp).toLocaleString()}</time>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-200">{event.details}</p>
+                    <p className="mt-1 text-[10px] text-slate-500">Recorded by {event.username || 'System Engine'}</p>
+                  </li>
+                ))}
+              </ol>
+            )}
+            {incident.dispatch_responder_type && incident.dispatch_status && (
+              <div className="mt-4 rounded-lg border border-violet-800/60 bg-violet-950/30 p-3 text-xs text-violet-200">
+                {incident.dispatch_responder_type} response status: {incident.dispatch_status.replace('_', ' ')}.
+                {incident.dispatch_status === 'dispatched' && ' Case remains pending for administrator review.'}
+              </div>
+            )}
             </div>
-          </div>
 
           {/* Action Area */}
           <div className="pt-4 border-t border-slate-800 space-y-3">
@@ -222,7 +249,7 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
                 </button>
               )}
 
-              {canDispatch && !isClosed && (
+              {canRequestDispatch && (
                 <div className="flex w-full flex-wrap items-end gap-2">
                   <label className="flex flex-col gap-1 text-[10px] text-slate-400">
                     Responder
@@ -255,6 +282,14 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
                   </button>
                 </div>
               )}
+              {canDispatch && isUnack && (
+                <p className="w-full text-[10px] text-amber-300">Acknowledge this incident before submitting a responder request to the dispatcher.</p>
+              )}
+              {canDispatch && hasOpenDispatch && incident.dispatch_responder_type && incident.dispatch_status && (
+                <p className="w-full text-[10px] text-slate-400">
+                  {incident.dispatch_responder_type} request is {incident.dispatch_status.replace('_', ' ')} in the dispatcher queue.
+                </p>
+              )}
 
               {canResolve && !isClosed && (
                 <>
@@ -278,7 +313,7 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
               )}
             </div>
             {actionError && <p role="alert" className="text-xs text-red-300">{actionError}</p>}
-            <p className="text-[10px] text-slate-500">Fall incidents default to Ambulance; weapons default to Police. A dispatcher will see the request in the shared queue. No external agency is contacted by this prototype.</p>
+            <p className="text-[10px] text-slate-500">Fall incidents default to Ambulance; weapons default to Police. Dispatcher status changes are recorded for review; this prototype does not contact external agencies.</p>
           </div>
 
         </div>

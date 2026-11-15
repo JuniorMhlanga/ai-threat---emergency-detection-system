@@ -8,7 +8,7 @@ import { IncidentModal } from './components/IncidentModal';
 import { AiSimulationPanel } from './components/AiSimulationPanel';
 import { AuditLogView } from './components/AuditLogView';
 import { DispatchQueue } from './components/DispatchQueue';
-import { User, Camera, Incident, AuditLog, DashboardSummary, DispatchRequest, DispatchStatus, ResponderType } from './types';
+import { User, Camera, Incident, AuditLog, DashboardSummary, DispatchRequest, DispatchStatus, IncidentTimelineEvent, ResponderType } from './types';
 import { canAccess, canBroadcastCamera } from '../auth.js';
 import { FileDown, Printer, ShieldAlert } from 'lucide-react';
 import { createIncidentReportCsv, createIncidentReportHtml } from './reportExport';
@@ -29,6 +29,9 @@ export default function App() {
   const [dismissedAlertIds, setDismissedAlertIds] = useState<Set<number>>(new Set());
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [selectedIncident, setSelectedIncident] = useState<Incident | null>(null);
+  const [incidentTimeline, setIncidentTimeline] = useState<IncidentTimelineEvent[]>([]);
+  const [incidentTimelineLoading, setIncidentTimelineLoading] = useState(false);
+  const [incidentTimelineError, setIncidentTimelineError] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [emergencyAlertMsg, setEmergencyAlertMsg] = useState<string | null>(null);
   const [incidentActionError, setIncidentActionError] = useState<string | null>(null);
@@ -48,13 +51,13 @@ export default function App() {
       case 3:
         return ['dashboard', 'incidents'];
       case 4:
-        return ['dashboard', 'audit_logs'];
+        return ['dashboard', 'incidents', 'audit_logs'];
       default:
         return ['dashboard'];
     }
   };
 
-  const hasAccess = (access: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch' | 'dispatch_manage' | 'acknowledge' | 'resolve') => {
+  const hasAccess = (access: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch_request' | 'dispatch_view' | 'dispatch_manage' | 'acknowledge' | 'resolve') => {
     if (!currentUser) return false;
     return canAccess(currentUser.role_id, access);
   };
@@ -89,7 +92,7 @@ export default function App() {
         hasAccess('cameras') ? fetch('/api/cameras', { headers }) : Promise.resolve(null),
         hasAccess('incidents') ? fetch('/api/incidents', { headers }) : Promise.resolve(null),
         hasAccess('audit_logs') ? fetch('/api/audit-logs', { headers }) : Promise.resolve(null),
-        hasAccess('dispatch') ? fetch('/api/dispatch', { headers }) : Promise.resolve(null),
+        hasAccess('dispatch_view') ? fetch('/api/dispatch', { headers }) : Promise.resolve(null),
       ]);
 
       const failures: string[] = [];
@@ -152,6 +155,45 @@ export default function App() {
       setDataLoadError(`Could not load system data. Check that the backend is running and your connection is available. ${detail}`);
     }
   };
+
+  useEffect(() => {
+    const incidentId = selectedIncident?.id;
+    if (!incidentId || !accessToken) {
+      setIncidentTimeline([]);
+      setIncidentTimelineError(null);
+      setIncidentTimelineLoading(false);
+      return;
+    }
+
+    let active = true;
+    setIncidentTimeline([]);
+    setIncidentTimelineError(null);
+    setIncidentTimelineLoading(true);
+    fetch(`/api/incidents/${incidentId}/timeline`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    })
+      .then(async (response) => {
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(data?.error || `Server returned ${response.status}`);
+        if (!Array.isArray(data)) throw new Error('The server returned an invalid incident timeline.');
+        return data as IncidentTimelineEvent[];
+      })
+      .then((events) => {
+        if (active) setIncidentTimeline(events);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        const message = error instanceof Error ? error.message : 'Unexpected error';
+        setIncidentTimelineError(`Could not load incident timeline: ${message}`);
+      })
+      .finally(() => {
+        if (active) setIncidentTimelineLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedIncident?.id, selectedIncident?.response_status, selectedIncident?.dispatch_status, accessToken]);
 
   useEffect(() => {
     if (!currentUser || !accessToken) return;
@@ -553,7 +595,7 @@ export default function App() {
     responderType: ResponderType = 'Police',
     notes?: string,
   ): Promise<boolean> => {
-    if (!currentUser || !accessToken || !hasAccess('dispatch')) return false;
+    if (!currentUser || !accessToken || !hasAccess('dispatch_request')) return false;
 
     setIncidentActionError(null);
     try {
@@ -572,6 +614,19 @@ export default function App() {
       }
 
       setEmergencyAlertMsg(data?.message || `${responderType} request recorded in the dispatch queue.`);
+      const request = data?.request as DispatchRequest | undefined;
+      if (request) {
+        setDispatchRequests((current) => [request, ...current.filter((item) => item.id !== request.id)]);
+        if (request.incident_id !== null) {
+          setSelectedIncident((current) => current?.id === request.incident_id
+            ? {
+                ...current,
+                dispatch_responder_type: request.responder_type,
+                dispatch_status: request.status,
+              }
+            : current);
+        }
+      }
       window.setTimeout(() => setEmergencyAlertMsg(null), 8000);
       void fetchData();
       return true;
@@ -596,6 +651,16 @@ export default function App() {
 
       const updatedRequest: DispatchRequest = data;
       setDispatchRequests((current) => current.map((request) => request.id === id ? updatedRequest : request));
+      if (updatedRequest.incident_id !== null) {
+        setSelectedIncident((current) => current?.id === updatedRequest.incident_id
+          ? {
+              ...current,
+              ...(updatedRequest.status === 'dispatched' ? { response_status: 'pending' as const } : {}),
+              dispatch_responder_type: updatedRequest.responder_type,
+              dispatch_status: updatedRequest.status,
+            }
+          : current);
+      }
       void fetchData();
     } catch (error) {
       console.error('Dispatch status update failed:', error);
@@ -637,6 +702,7 @@ export default function App() {
   const statusStyleMap: Record<string, string> = {
     unacknowledged: 'border-amber-500/30 bg-amber-500/10 text-amber-200',
     acknowledged: 'border-blue-500/30 bg-blue-500/10 text-blue-200',
+    pending: 'border-violet-500/30 bg-violet-500/10 text-violet-200',
     resolved: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200',
     false_alarm: 'border-slate-500/30 bg-slate-500/10 text-slate-200',
   };
@@ -662,7 +728,7 @@ export default function App() {
   });
 
   const dispatchReportRows = auditLogs
-    .filter((log) => log.action.startsWith('DISPATCH_'))
+    .filter((log) => log.action.startsWith('DISPATCH_') || log.action === 'RESPONDER_DISPATCHED')
     .slice(0, 5)
     .map((log) => ({
       initiator: log.username || 'Unknown',
@@ -749,8 +815,8 @@ export default function App() {
         <div className="space-y-6">
           <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5">
             <p className="text-xs uppercase tracking-[0.25em] text-sky-400">Auditor view</p>
-            <h2 className="mt-2 text-2xl font-bold text-white">Compliance and review dashboard</h2>
-            <p className="mt-2 text-sm text-slate-400">Read-only access to system health, incident history, and audit records for accountability and reporting.</p>
+              <h2 className="mt-2 text-2xl font-bold text-white">Compliance and review dashboard</h2>
+              <p className="mt-2 text-sm text-slate-400">Read-only access to system health, complete incident timelines, and audit records for accountability and reporting.</p>
           </div>
 
           <MetricsOverview
@@ -799,14 +865,9 @@ export default function App() {
 
           <div className="grid grid-cols-1 xl:grid-cols-[1.2fr_0.8fr] gap-6">
             <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
-              <div className="mb-3 flex items-center justify-between">
+              <div className="mb-3">
                 <h3 className="text-sm font-bold text-slate-200">Priority incident queue</h3>
-                <button
-                  onClick={() => void handleEmergencyBroadcast()}
-                  className="rounded-lg bg-red-600 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-white hover:bg-red-500"
-                >
-                  Request Police (sector-wide)
-                </button>
+                <p className="mt-1 text-[11px] text-slate-400">Security requests appear here after an incident is acknowledged.</p>
               </div>
               <IncidentTable
                 incidents={incidents.filter((incident) => incident.severity === 'CRITICAL' || incident.severity === 'HIGH')}
@@ -848,7 +909,7 @@ export default function App() {
           <div className="rounded-2xl border border-blue-700/40 bg-blue-950/20 p-5">
             <p className="text-xs uppercase tracking-[0.25em] text-blue-300">Security officer view</p>
             <h2 className="mt-2 text-2xl font-bold text-white">Monitoring and response dashboard</h2>
-            <p className="mt-2 text-sm text-slate-300">Review live camera health, acknowledge active incidents, and resolve confirmed threats in real time.</p>
+            <p className="mt-2 text-sm text-slate-300">Review live camera health, acknowledge incidents, and submit Police or Ambulance requests to the dispatcher. Only an administrator can resolve a case.</p>
           </div>
 
           <MetricsOverview
@@ -1164,7 +1225,7 @@ export default function App() {
         currentUser={currentUser}
         activeTab={activeTab}
         visibleTabs={visibleTabs}
-        canDispatch={hasAccess('dispatch')}
+        canDispatch={hasAccess('dispatch_request')}
         setActiveTab={(tab) => {
           if (hasAccess(tab)) setActiveTab(tab);
         }}
@@ -1243,7 +1304,11 @@ export default function App() {
           <div className="space-y-4">
             <div>
               <h2 className="text-lg font-bold text-slate-100">Incident Management Console</h2>
-              <p className="text-xs text-slate-400">Search, filter, acknowledge, and resolve detected threats</p>
+              <p className="text-xs text-slate-400">
+                {hasAccess('acknowledge') || hasAccess('resolve')
+                  ? 'Search, filter, acknowledge, and review incident response status'
+                  : 'Read-only incident history. Open any incident to review its complete timeline.'}
+              </p>
             </div>
             <IncidentTable
               incidents={incidents}
@@ -1270,7 +1335,10 @@ export default function App() {
         onDispatch={handleIncidentDispatch}
         canAcknowledge={hasAccess('acknowledge')}
         canResolve={hasAccess('resolve')}
-        canDispatch={hasAccess('dispatch')}
+        canDispatch={hasAccess('dispatch_request')}
+        timeline={incidentTimeline}
+        timelineLoading={incidentTimelineLoading}
+        timelineError={incidentTimelineError}
         actionError={incidentActionError}
       />
 

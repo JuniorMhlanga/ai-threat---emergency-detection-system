@@ -53,7 +53,7 @@ CREATE TABLE incidents (
     timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     severity VARCHAR(50) NOT NULL CHECK (severity IN ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW')),
     camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
-    response_status VARCHAR(50) NOT NULL CHECK (response_status IN ('unacknowledged', 'acknowledged', 'in_progress', 'resolved', 'false_alarm')) DEFAULT 'unacknowledged',
+    response_status VARCHAR(50) NOT NULL CHECK (response_status IN ('unacknowledged', 'acknowledged', 'pending', 'in_progress', 'resolved', 'false_alarm')) DEFAULT 'unacknowledged',
     acknowledged_by VARCHAR(100),
     acknowledged_at TIMESTAMP WITH TIME ZONE
 );
@@ -102,6 +102,7 @@ CREATE TABLE alert_recipients (
 CREATE TABLE audit_logs (
     id SERIAL PRIMARY KEY,
     user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    incident_id INTEGER REFERENCES incidents(id) ON DELETE SET NULL,
     action VARCHAR(255) NOT NULL,
     details TEXT,
     timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -111,7 +112,7 @@ CREATE TABLE dispatch_requests (
     id SERIAL PRIMARY KEY,
     incident_id INTEGER REFERENCES incidents(id) ON DELETE SET NULL,
     responder_type VARCHAR(20) NOT NULL CHECK (responder_type IN ('Police', 'Ambulance')),
-    status VARCHAR(20) NOT NULL CHECK (status IN ('requested', 'assigned', 'en_route', 'completed', 'cancelled')) DEFAULT 'requested',
+    status VARCHAR(20) NOT NULL CHECK (status IN ('requested', 'assigned', 'dispatched', 'en_route', 'completed', 'cancelled')) DEFAULT 'requested',
     requested_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     handled_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
     notes TEXT,
@@ -128,6 +129,7 @@ CREATE INDEX idx_incidents_response_status ON incidents(response_status);
 CREATE INDEX idx_detections_incident_id ON detections(incident_id);
 CREATE INDEX idx_alerts_incident_id ON alerts(incident_id);
 CREATE INDEX idx_audit_logs_timestamp ON audit_logs(timestamp DESC);
+CREATE INDEX audit_logs_incident_id_idx ON audit_logs(incident_id);
 CREATE INDEX dispatch_requests_created_at_idx ON dispatch_requests(created_at DESC);
 CREATE INDEX dispatch_requests_status_idx ON dispatch_requests(status);
 
@@ -138,7 +140,7 @@ CREATE INDEX dispatch_requests_status_idx ON dispatch_requests(status);
 -- 1. Roles Seed
 INSERT INTO roles (id, name, description) VALUES
 (1, 'Super Admin', 'Full system control, rule configuration, and security management'),
-(2, 'Security Officer', 'Monitors live feeds, acknowledges threat alerts, and dispatches responders'),
+(2, 'Security Officer', 'Monitors live feeds, acknowledges incidents, and submits responder requests to dispatch'),
 (3, 'Dispatcher', 'Coordinates emergency response teams and field personnel'),
 (4, 'Auditor', 'Read-only access for compliance and audit logging');
 

@@ -11,6 +11,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { createServer as createViteServer } from "vite";
 import twilio from "twilio";
 import { canAccess, canBroadcastCamera, ROLE_PERMISSIONS } from "./auth.js";
+import { DISPATCH_STATUS_TRANSITIONS, isDispatchTransitionAllowed } from "./incidentWorkflow.js";
 import {
   createSmtpTransport,
   getSmtpConfigurationError,
@@ -151,9 +152,11 @@ interface Incident {
   severity: "CRITICAL" | "HIGH" | "MEDIUM" | "LOW";
   camera_id: number;
   camera_location?: string;
-  response_status: "unacknowledged" | "acknowledged" | "in_progress" | "resolved" | "false_alarm";
+  response_status: "unacknowledged" | "acknowledged" | "pending" | "in_progress" | "resolved" | "false_alarm";
   acknowledged_by?: string;
   acknowledged_at?: string;
+  dispatch_responder_type?: ResponderType | null;
+  dispatch_status?: DispatchStatus | null;
 }
 
 interface Detection {
@@ -186,6 +189,7 @@ interface OutboundAlert extends Alert {
 interface AuditLog {
   id: number;
   user_id: number | null;
+  incident_id?: number | null;
   username?: string;
   action: string;
   details: string;
@@ -193,7 +197,7 @@ interface AuditLog {
 }
 
 type ResponderType = "Police" | "Ambulance";
-type DispatchStatus = "requested" | "assigned" | "en_route" | "completed" | "cancelled";
+type DispatchStatus = "requested" | "assigned" | "dispatched" | "en_route" | "completed" | "cancelled";
 
 interface DispatchRequest {
   id: number;
@@ -246,7 +250,7 @@ async function ensureDatabaseReady() {
         timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
         severity VARCHAR(50) NOT NULL CHECK (severity IN ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW')),
         camera_id INTEGER NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
-        response_status VARCHAR(50) NOT NULL CHECK (response_status IN ('unacknowledged', 'acknowledged', 'in_progress', 'resolved', 'false_alarm')) DEFAULT 'unacknowledged'
+        response_status VARCHAR(50) NOT NULL CHECK (response_status IN ('unacknowledged', 'acknowledged', 'pending', 'in_progress', 'resolved', 'false_alarm')) DEFAULT 'unacknowledged'
       );
 
       CREATE TABLE IF NOT EXISTS detections (
@@ -279,6 +283,7 @@ async function ensureDatabaseReady() {
       CREATE TABLE IF NOT EXISTS audit_logs (
         id SERIAL PRIMARY KEY,
         user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        incident_id INTEGER REFERENCES incidents(id) ON DELETE SET NULL,
         action VARCHAR(255) NOT NULL,
         details TEXT,
         timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -288,7 +293,7 @@ async function ensureDatabaseReady() {
         id SERIAL PRIMARY KEY,
         incident_id INTEGER REFERENCES incidents(id) ON DELETE SET NULL,
         responder_type VARCHAR(20) NOT NULL CHECK (responder_type IN ('Police', 'Ambulance')),
-        status VARCHAR(20) NOT NULL CHECK (status IN ('requested', 'assigned', 'en_route', 'completed', 'cancelled')) DEFAULT 'requested',
+        status VARCHAR(20) NOT NULL CHECK (status IN ('requested', 'assigned', 'dispatched', 'en_route', 'completed', 'cancelled')) DEFAULT 'requested',
         requested_by INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
         handled_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
         notes TEXT,
@@ -312,11 +317,35 @@ async function ensureDatabaseReady() {
   await pool.query(`
     ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_by VARCHAR(100);
     ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMP WITH TIME ZONE;
+    ALTER TABLE incidents DROP CONSTRAINT IF EXISTS incidents_response_status_check;
+    ALTER TABLE incidents ADD CONSTRAINT incidents_response_status_check
+      CHECK (response_status IN ('unacknowledged', 'acknowledged', 'pending', 'in_progress', 'resolved', 'false_alarm'));
     ALTER TABLE detections ALTER COLUMN evidence_image_path TYPE TEXT;
     ALTER TABLE alerts ADD COLUMN IF NOT EXISTS provider_message_sid VARCHAR(64);
     ALTER TABLE alerts ADD COLUMN IF NOT EXISTS error_message TEXT;
+    ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS incident_id INTEGER REFERENCES incidents(id) ON DELETE SET NULL;
+    ALTER TABLE dispatch_requests DROP CONSTRAINT IF EXISTS dispatch_requests_status_check;
+    ALTER TABLE dispatch_requests ADD CONSTRAINT dispatch_requests_status_check
+      CHECK (status IN ('requested', 'assigned', 'dispatched', 'en_route', 'completed', 'cancelled'));
+    CREATE INDEX IF NOT EXISTS audit_logs_incident_id_idx ON audit_logs(incident_id);
     CREATE UNIQUE INDEX IF NOT EXISTS alerts_provider_message_sid_idx
       ON alerts(provider_message_sid) WHERE provider_message_sid IS NOT NULL;
+  `);
+  await pool.query(`
+    UPDATE audit_logs
+    SET incident_id = substring(details FROM 'Incident #([0-9]+)')::INTEGER
+    WHERE incident_id IS NULL
+      AND action IN ('INCIDENT_ACKNOWLEDGE', 'INCIDENT_RESOLVED', 'INCIDENT_FALSE_ALARM', 'DISPATCH_REQUESTED')
+      AND details ~ 'Incident #[0-9]+';
+
+    UPDATE audit_logs a
+    SET incident_id = d.incident_id
+    FROM dispatch_requests d
+    WHERE a.incident_id IS NULL
+      AND a.action = 'DISPATCH_STATUS_UPDATED'
+      AND a.details ~* 'dispatch request #[0-9]+'
+      AND d.id = substring(a.details FROM '(?i)dispatch request #([0-9]+)')::INTEGER
+      AND d.incident_id IS NOT NULL;
   `);
 
   const roleCount = await pool.query('SELECT COUNT(*)::int AS count FROM roles');
@@ -324,11 +353,15 @@ async function ensureDatabaseReady() {
     await pool.query(`
         INSERT INTO roles (id, name, description) VALUES
           (1, 'Super Admin', 'Full system control, rule configuration, and security management'),
-          (2, 'Security Officer', 'Monitors live feeds, acknowledges threat alerts, and dispatches responders'),
+          (2, 'Security Officer', 'Monitors live feeds, acknowledges incidents, and submits responder requests to dispatch'),
           (3, 'Dispatcher', 'Coordinates emergency response teams and field personnel'),
           (4, 'Auditor', 'Read-only access for compliance and audit logging');
       `);
   }
+  await pool.query(
+    "UPDATE roles SET description = $1 WHERE id = 2 AND name = 'Security Officer'",
+    ["Monitors live feeds, acknowledges incidents, and submits responder requests to dispatch"]
+  );
 
   const userCount = await pool.query('SELECT COUNT(*)::int AS count FROM users');
   if (userCount.rows[0].count === 0) {
@@ -507,7 +540,7 @@ async function requireAuth(req: any, res: any, next: any) {
   }
 }
 
-function requirePermission(permission: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch' | 'dispatch_manage' | 'acknowledge' | 'resolve') {
+function requirePermission(permission: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch_request' | 'dispatch_view' | 'dispatch_manage' | 'acknowledge' | 'resolve') {
   return (req: any, res: any, next: any) => {
     if (!req.user) {
       return res.status(401).json({ error: 'Authentication required' });
@@ -559,7 +592,7 @@ async function requireWebhookAuth(req: any, res: any, next: any) {
 // Initial Data Sets
 let roles: Role[] = [
   { id: 1, name: "Super Admin", description: "Full system control, rule configuration, and security management" },
-  { id: 2, name: "Security Officer", description: "Monitors live feeds, acknowledges threat alerts, and dispatches responders" },
+  { id: 2, name: "Security Officer", description: "Monitors live feeds, acknowledges incidents, and submits responder requests to dispatch" },
   { id: 3, name: "Dispatcher", description: "Coordinates emergency response teams and field personnel" },
   { id: 4, name: "Auditor", description: "Read-only access for compliance and audit logging" },
 ];
@@ -787,26 +820,27 @@ async function sendOutboundAlert(alert: OutboundAlert, incident: Incident, camer
 
 let auditLogs: AuditLog[] = [
   { id: 1, user_id: 1, username: "admin", action: "SYSTEM_BOOT", details: "Security monitoring core initialised. Webhook listening on /api/detections/webhook", timestamp: new Date(Date.now() - 86400000 * 2).toISOString() },
-  { id: 2, user_id: 2, username: "officer_john", action: "INCIDENT_ACKNOWLEDGE", details: "Acknowledged Incident #102 (Fall/Collapse in West Parking)", timestamp: new Date(Date.now() - 1000 * 60 * 30).toISOString() },
+  { id: 2, user_id: 2, incident_id: 102, username: "officer_john", action: "INCIDENT_ACKNOWLEDGE", details: "Acknowledged Incident #102 (Fall/Collapse in West Parking)", timestamp: new Date(Date.now() - 1000 * 60 * 30).toISOString() },
   { id: 3, user_id: 1, username: "admin", action: "CAMERA_UPDATE", details: "Camera #5 status updated to warning (low frame rate detected)", timestamp: new Date(Date.now() - 1000 * 60 * 10).toISOString() },
 ];
 let dispatchRequests: DispatchRequest[] = [];
 
 // Helper to write to audit log
-async function addAuditLog(userId: number | null, username: string, action: string, details: string) {
+async function addAuditLog(userId: number | null, username: string, action: string, details: string, incidentId?: number | null) {
   let newLog: AuditLog;
   if (pool) {
     const result = await pool.query(
-      `INSERT INTO audit_logs (user_id, action, details)
-       VALUES ($1, $2, $3)
-       RETURNING id, user_id, action, details, timestamp`,
-      [userId, action, details]
+      `INSERT INTO audit_logs (user_id, incident_id, action, details)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, user_id, incident_id, action, details, timestamp`,
+      [userId, incidentId ?? null, action, details]
     );
     newLog = { ...result.rows[0], username };
   } else {
     newLog = {
       id: auditLogs.length + 1,
       user_id: userId,
+      incident_id: incidentId ?? null,
       username,
       action,
       details,
@@ -1191,10 +1225,19 @@ app.get("/api/incidents", requireAuth, requirePermission('incidents'), async (re
         `SELECT i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
                 c.location AS camera_location, i.response_status,
                 i.acknowledged_by, i.acknowledged_at,
+                latest_dispatch.responder_type AS dispatch_responder_type,
+                latest_dispatch.status AS dispatch_status,
                 (SELECT row_to_json(d) FROM detections d
                  WHERE d.incident_id = i.id ORDER BY d.created_at DESC LIMIT 1) AS detection
          FROM incidents i
          LEFT JOIN cameras c ON c.id = i.camera_id
+         LEFT JOIN LATERAL (
+           SELECT d.responder_type, d.status
+           FROM dispatch_requests d
+           WHERE d.incident_id = i.id
+           ORDER BY d.created_at DESC, d.id DESC
+           LIMIT 1
+         ) latest_dispatch ON TRUE
          ${filters.length ? `WHERE ${filters.join(" AND ")}` : ""}
          ORDER BY i.timestamp DESC`,
         params
@@ -1228,9 +1271,12 @@ app.get("/api/incidents", requireAuth, requirePermission('incidents'), async (re
   // Attach matching detection to each incident
   const enriched = filtered.map(inc => {
     const det = detections.find(d => d.incident_id === inc.id);
+    const latestDispatch = dispatchRequests.find(request => request.incident_id === inc.id);
     return {
       ...inc,
       detection: det || null,
+      dispatch_responder_type: latestDispatch?.responder_type ?? null,
+      dispatch_status: latestDispatch?.status ?? null,
     };
   });
 
@@ -1431,31 +1477,112 @@ app.get("/api/incidents/:id/full-details", requireAuth, requirePermission('incid
   }
 });
 
+app.get("/api/incidents/:id/timeline", requireAuth, requirePermission('incidents'), async (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: "Invalid incident ID" });
+
+  try {
+    let incident: Incident | undefined;
+    let events: AuditLog[] = [];
+    if (pool) {
+      const incidentResult = await pool.query(
+        `SELECT i.id, i.incident_type, i.timestamp, i.camera_id, c.location AS camera_location
+         FROM incidents i
+         LEFT JOIN cameras c ON c.id = i.camera_id
+         WHERE i.id = $1`,
+        [id]
+      );
+      if (!incidentResult.rows[0]) return res.status(404).json({ error: "Incident not found" });
+      incident = incidentResult.rows[0];
+      const eventResult = await pool.query(
+        `SELECT a.id, a.user_id, a.incident_id, u.username, a.action, a.details, a.timestamp
+         FROM audit_logs a
+         LEFT JOIN users u ON u.id = a.user_id
+         WHERE a.incident_id = $1
+         ORDER BY a.timestamp ASC, a.id ASC`,
+        [id]
+      );
+      events = eventResult.rows;
+    } else {
+      incident = incidents.find(item => item.id === id);
+      if (!incident) return res.status(404).json({ error: "Incident not found" });
+      events = auditLogs.filter(event => event.incident_id === id);
+    }
+
+    if (!events.some(event => event.action === "INCIDENT_CREATED")) {
+      events.unshift({
+        id: 0,
+        user_id: null,
+        incident_id: id,
+        username: "System Engine",
+        action: "INCIDENT_LOGGED",
+        details: `${incident.incident_type} detected on ${incident.camera_location || `Camera #${incident.camera_id}`} and logged by the monitoring system.`,
+        timestamp: incident.timestamp,
+      });
+    } else {
+      events = events.map(event => ({
+        ...event,
+        username: event.username || "System Engine",
+      }));
+    }
+    res.json(events);
+  } catch (error) {
+    console.error("[Database Error] Incident timeline query failed", error);
+    res.status(500).json({ error: "Failed to load incident timeline" });
+  }
+});
+
 app.patch("/api/incidents/:id/acknowledge", requireAuth, requirePermission('acknowledge'), async (req, res) => {
-  const id = parseInt(req.params.id, 10);
+  const id = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: "Invalid incident ID" });
   const officerName = req.user.username;
   try {
     let incident = incidents.find(i => i.id === id);
     if (pool) {
-      const result = await pool.query(
-        `UPDATE incidents AS i
-         SET response_status = 'acknowledged', acknowledged_by = $1, acknowledged_at = CURRENT_TIMESTAMP
-         FROM cameras AS c
-         WHERE i.id = $2 AND c.id = i.camera_id
-         RETURNING i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
-                   c.location AS camera_location, i.response_status, i.acknowledged_by, i.acknowledged_at`,
-        [officerName, id]
-      );
-      if (!result.rows[0]) return res.status(404).json({ error: "Incident not found" });
-      incident = { ...incident, ...result.rows[0] };
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await client.query(
+          `UPDATE incidents AS i
+           SET response_status = 'acknowledged', acknowledged_by = $1, acknowledged_at = CURRENT_TIMESTAMP
+           FROM cameras AS c
+           WHERE i.id = $2 AND c.id = i.camera_id AND i.response_status = 'unacknowledged'
+           RETURNING i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
+                     c.location AS camera_location, i.response_status, i.acknowledged_by, i.acknowledged_at`,
+          [officerName, id]
+        );
+        if (!result.rows[0]) {
+          const existing = await client.query("SELECT response_status FROM incidents WHERE id = $1", [id]);
+          await client.query("ROLLBACK");
+          if (!existing.rows[0]) return res.status(404).json({ error: "Incident not found" });
+          return res.status(409).json({ error: "Only an unacknowledged incident can be acknowledged" });
+        }
+        incident = { ...incident, ...result.rows[0] };
+        const audit = await client.query(
+          `INSERT INTO audit_logs (user_id, incident_id, action, details)
+           VALUES ($1, $2, 'INCIDENT_ACKNOWLEDGE', $3)
+           RETURNING id, user_id, incident_id, action, details, timestamp`,
+          [req.user.id, id, `Security Officer ${officerName} acknowledged Incident #${id} (${incident.incident_type})`]
+        );
+        await client.query("COMMIT");
+        auditLogs.unshift({ ...audit.rows[0], username: officerName });
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
     } else {
       if (!incident) return res.status(404).json({ error: "Incident not found" });
+      if (incident.response_status !== "unacknowledged") {
+        return res.status(409).json({ error: "Only an unacknowledged incident can be acknowledged" });
+      }
       incident.response_status = "acknowledged";
       incident.acknowledged_by = officerName;
       incident.acknowledged_at = new Date().toISOString();
+      await addAuditLog(req.user.id, officerName, "INCIDENT_ACKNOWLEDGE", `Security Officer ${officerName} acknowledged Incident #${id} (${incident.incident_type})`, id);
     }
 
-    await addAuditLog(req.user.id, officerName, "INCIDENT_ACKNOWLEDGE", `Officer ${officerName} acknowledged Incident #${id} (${incident.incident_type})`);
     broadcastWebSocketMessage("INCIDENT_UPDATED", incident);
 
     res.json(incident);
@@ -1466,30 +1593,62 @@ app.patch("/api/incidents/:id/acknowledge", requireAuth, requirePermission('ackn
 });
 
 app.patch("/api/incidents/:id/resolve", requireAuth, requirePermission('resolve'), async (req, res) => {
-  const id = parseInt(req.params.id, 10);
+  const id = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: "Invalid incident ID" });
   const { resolution_note, is_false_alarm } = req.body;
   const officerName = req.user.username;
   const responseStatus = is_false_alarm ? "false_alarm" : "resolved";
   try {
     let incident = incidents.find(i => i.id === id);
     if (pool) {
-      const result = await pool.query(
-        `UPDATE incidents AS i
-         SET response_status = $1
-         FROM cameras AS c
-         WHERE i.id = $2 AND c.id = i.camera_id
-         RETURNING i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
-                   c.location AS camera_location, i.response_status, i.acknowledged_by, i.acknowledged_at`,
-        [responseStatus, id]
-      );
-      if (!result.rows[0]) return res.status(404).json({ error: "Incident not found" });
-      incident = { ...incident, ...result.rows[0] };
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await client.query(
+          `UPDATE incidents AS i
+           SET response_status = $1
+           FROM cameras AS c
+           WHERE i.id = $2 AND c.id = i.camera_id
+           RETURNING i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
+                     c.location AS camera_location, i.response_status, i.acknowledged_by, i.acknowledged_at`,
+          [responseStatus, id]
+        );
+        if (!result.rows[0]) {
+          await client.query("ROLLBACK");
+          return res.status(404).json({ error: "Incident not found" });
+        }
+        incident = { ...incident, ...result.rows[0] };
+        const audit = await client.query(
+          `INSERT INTO audit_logs (user_id, incident_id, action, details)
+           VALUES ($1, $2, $3, $4)
+           RETURNING id, user_id, incident_id, action, details, timestamp`,
+          [
+            req.user.id,
+            id,
+            is_false_alarm ? "INCIDENT_FALSE_ALARM" : "INCIDENT_RESOLVED",
+            `Incident #${id} resolved by Admin ${officerName} as ${incident.response_status}. Note: ${resolution_note || "Resolved by administrator"}`,
+          ]
+        );
+        await client.query("COMMIT");
+        auditLogs.unshift({ ...audit.rows[0], username: officerName });
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
     } else {
       if (!incident) return res.status(404).json({ error: "Incident not found" });
       incident.response_status = responseStatus;
+      await addAuditLog(
+        req.user.id,
+        officerName,
+        is_false_alarm ? "INCIDENT_FALSE_ALARM" : "INCIDENT_RESOLVED",
+        `Incident #${id} resolved by Admin ${officerName} as ${incident.response_status}. Note: ${resolution_note || "Resolved by administrator"}`,
+        id,
+      );
     }
 
-    await addAuditLog(req.user.id, officerName, is_false_alarm ? "INCIDENT_FALSE_ALARM" : "INCIDENT_RESOLVED", `Incident #${id} resolved as ${incident.response_status}. Note: ${resolution_note || "Resolved by operator"}`);
     broadcastWebSocketMessage("INCIDENT_UPDATED", incident);
 
     res.json(incident);
@@ -1499,7 +1658,7 @@ app.patch("/api/incidents/:id/resolve", requireAuth, requirePermission('resolve'
   }
 });
 
-app.get("/api/dispatch", requireAuth, requirePermission('dispatch'), async (_req, res) => {
+app.get("/api/dispatch", requireAuth, requirePermission('dispatch_view'), async (_req, res) => {
   try {
     if (!pool) return res.json(dispatchRequests);
     const result = await pool.query(
@@ -1521,7 +1680,7 @@ app.get("/api/dispatch", requireAuth, requirePermission('dispatch'), async (_req
   }
 });
 
-app.post("/api/dispatch", requireAuth, requirePermission('dispatch'), async (req, res) => {
+app.post("/api/dispatch", requireAuth, requirePermission('dispatch_request'), async (req, res) => {
   const { incident_id: incidentId, responder_type: responderType, notes } = req.body;
   if (incidentId !== undefined && (!Number.isInteger(incidentId) || incidentId < 1)) {
     return res.status(400).json({ error: "incident_id must be a positive integer" });
@@ -1547,6 +1706,25 @@ app.post("/api/dispatch", requireAuth, requirePermission('dispatch'), async (req
     if (incident && (incident.response_status === "resolved" || incident.response_status === "false_alarm")) {
       return res.status(409).json({ error: "A responder cannot be requested for a closed incident" });
     }
+    if (incident && !["acknowledged", "pending"].includes(incident.response_status)) {
+      return res.status(409).json({ error: "A Security Officer must acknowledge the incident before requesting a responder" });
+    }
+
+    if (incidentId !== undefined) {
+      const activeRequest = pool
+        ? (await pool.query(
+            `SELECT id FROM dispatch_requests
+             WHERE incident_id = $1 AND status NOT IN ('completed', 'cancelled')
+             LIMIT 1`,
+            [incidentId]
+          )).rows[0]
+        : dispatchRequests.find(request =>
+            request.incident_id === incidentId && !["completed", "cancelled"].includes(request.status)
+          );
+      if (activeRequest) {
+        return res.status(409).json({ error: "An active responder request already exists for this incident" });
+      }
+    }
 
     const detail = incident
       ? `${req.user.username} requested ${responderType} for Incident #${incidentId} (${incident.incident_type}).`
@@ -1564,9 +1742,9 @@ app.post("/api/dispatch", requireAuth, requirePermission('dispatch'), async (req
           [incidentId ?? null, responderType, req.user.id, notes?.trim() || null]
         );
         const audit = await client.query(
-          `INSERT INTO audit_logs (user_id, action, details) VALUES ($1, 'DISPATCH_REQUESTED', $2)
-           RETURNING id, user_id, action, details, timestamp`,
-          [req.user.id, detail]
+          `INSERT INTO audit_logs (user_id, incident_id, action, details) VALUES ($1, $2, 'DISPATCH_REQUESTED', $3)
+           RETURNING id, user_id, incident_id, action, details, timestamp`,
+          [req.user.id, incidentId ?? null, detail]
         );
         const row = inserted.rows[0];
         request = {
@@ -1601,13 +1779,13 @@ app.post("/api/dispatch", requireAuth, requirePermission('dispatch'), async (req
         updated_at: new Date().toISOString(),
       };
       dispatchRequests.unshift(request);
-      await addAuditLog(req.user.id, req.user.username, "DISPATCH_REQUESTED", detail);
+      await addAuditLog(req.user.id, req.user.username, "DISPATCH_REQUESTED", detail, incidentId);
     }
 
     broadcastWebSocketMessage("DISPATCH_REQUESTED", request, [1, 2, 3]);
     res.status(201).json({
       request,
-      message: `${responderType} dispatch request recorded for the dispatcher queue. An external agency integration is not configured.`,
+      message: `${responderType} request sent to the dispatcher queue. An external agency integration is not configured.`,
     });
   } catch (error) {
     console.error("[Database Error] Dispatch request could not be persisted", error);
@@ -1618,31 +1796,26 @@ app.post("/api/dispatch", requireAuth, requirePermission('dispatch'), async (req
 app.patch("/api/dispatch/:id", requireAuth, requirePermission('dispatch_manage'), async (req, res) => {
   const id = Number.parseInt(req.params.id, 10);
   const nextStatus = req.body.status as DispatchStatus;
-  const transitions: Record<DispatchStatus, DispatchStatus[]> = {
-    requested: ["assigned", "cancelled"],
-    assigned: ["en_route", "cancelled"],
-    en_route: ["completed", "cancelled"],
-    completed: [],
-    cancelled: [],
-  };
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: "Invalid dispatch request ID" });
-  if (!Object.hasOwn(transitions, nextStatus)) {
+  if (!Object.hasOwn(DISPATCH_STATUS_TRANSITIONS, nextStatus)) {
     return res.status(400).json({ error: "Invalid dispatch status" });
   }
 
   try {
     let request: DispatchRequest | undefined;
+    let updatedIncident: Incident | undefined;
     if (pool) {
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
+        const allowedPreviousStatuses = Object.entries(DISPATCH_STATUS_TRANSITIONS)
+          .filter(([, allowedStatuses]) => allowedStatuses.includes(nextStatus))
+          .map(([status]) => status);
         const updated = await client.query(
           `UPDATE dispatch_requests SET status = $1, handled_by = $2, updated_at = CURRENT_TIMESTAMP
            WHERE id = $3 AND status = ANY($4::varchar[])
            RETURNING id, incident_id, responder_type, status, requested_by, handled_by, notes, created_at, updated_at`,
-          [nextStatus, req.user.id, id, Object.entries(transitions)
-            .filter(([, allowed]) => allowed.includes(nextStatus))
-            .map(([status]) => status)]
+          [nextStatus, req.user.id, id, allowedPreviousStatuses]
         );
         if (!updated.rows[0]) {
           const exists = await client.query("SELECT status FROM dispatch_requests WHERE id = $1", [id]);
@@ -1650,11 +1823,6 @@ app.patch("/api/dispatch/:id", requireAuth, requirePermission('dispatch_manage')
           if (!exists.rows[0]) return res.status(404).json({ error: "Dispatch request not found" });
           return res.status(409).json({ error: "This dispatch status transition is not allowed" });
         }
-        const audit = await client.query(
-          `INSERT INTO audit_logs (user_id, action, details) VALUES ($1, 'DISPATCH_STATUS_UPDATED', $2)
-           RETURNING id, user_id, action, details, timestamp`,
-          [req.user.id, `${req.user.username} changed dispatch request #${id} to ${nextStatus}.`]
-        );
         const row = updated.rows[0];
         const related = await client.query(
           `SELECT i.incident_type, c.location AS camera_location, requester.username AS requester_username
@@ -1671,6 +1839,33 @@ app.patch("/api/dispatch/:id", requireAuth, requirePermission('dispatch_manage')
           ...related.rows[0],
           handler_username: handler.rows[0]?.username ?? null,
         };
+        if (nextStatus === "dispatched" && row.incident_id !== null) {
+          const incidentResult = await client.query(
+            `UPDATE incidents AS i
+             SET response_status = 'pending'
+             FROM cameras AS c
+             WHERE i.id = $1 AND c.id = i.camera_id
+               AND i.response_status NOT IN ('resolved', 'false_alarm')
+             RETURNING i.id, i.incident_type, i.timestamp, i.severity, i.camera_id,
+                       c.location AS camera_location, i.response_status, i.acknowledged_by, i.acknowledged_at`,
+            [row.incident_id]
+          );
+          if (!incidentResult.rows[0]) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({ error: "Cannot dispatch a responder for a closed or unavailable incident" });
+          }
+          updatedIncident = incidentResult.rows[0];
+        }
+        const auditAction = nextStatus === "dispatched" ? "RESPONDER_DISPATCHED" : "DISPATCH_STATUS_UPDATED";
+        const auditDetails = nextStatus === "dispatched"
+          ? `${req.user.username} marked ${row.responder_type} as dispatched${row.incident_id ? ` for Incident #${row.incident_id}` : " for the sector-wide request"}.`
+          : `${req.user.username} changed dispatch request #${id} to ${nextStatus}.`;
+        const audit = await client.query(
+          `INSERT INTO audit_logs (user_id, incident_id, action, details)
+           VALUES ($1, $2, $3, $4)
+           RETURNING id, user_id, incident_id, action, details, timestamp`,
+          [req.user.id, row.incident_id, auditAction, auditDetails]
+        );
         await client.query("COMMIT");
         auditLogs.unshift({ ...audit.rows[0], username: req.user.username });
       } catch (error) {
@@ -1682,18 +1877,33 @@ app.patch("/api/dispatch/:id", requireAuth, requirePermission('dispatch_manage')
     } else {
       const current = dispatchRequests.find((item) => item.id === id);
       if (!current) return res.status(404).json({ error: "Dispatch request not found" });
-      if (!transitions[current.status].includes(nextStatus)) {
+      if (!isDispatchTransitionAllowed(current.status, nextStatus)) {
         return res.status(409).json({ error: "This dispatch status transition is not allowed" });
+      }
+      if (nextStatus === "dispatched" && current.incident_id !== null) {
+        const incident = incidents.find(item => item.id === current.incident_id);
+        if (!incident || incident.response_status === "resolved" || incident.response_status === "false_alarm") {
+          return res.status(409).json({ error: "Cannot dispatch a responder for a closed or unavailable incident" });
+        }
+        incident.response_status = "pending";
+        incident.dispatch_responder_type = current.responder_type;
+        incident.dispatch_status = "dispatched";
+        updatedIncident = incident;
       }
       current.status = nextStatus;
       current.handled_by = req.user.id;
       current.handler_username = req.user.username;
       current.updated_at = new Date().toISOString();
       request = current;
-      await addAuditLog(req.user.id, req.user.username, "DISPATCH_STATUS_UPDATED", `Dispatch request #${id} changed to ${nextStatus}.`);
+      const auditAction = nextStatus === "dispatched" ? "RESPONDER_DISPATCHED" : "DISPATCH_STATUS_UPDATED";
+      const auditDetails = nextStatus === "dispatched"
+        ? `${req.user.username} marked ${current.responder_type} as dispatched${current.incident_id ? ` for Incident #${current.incident_id}` : " for the sector-wide request"}.`
+        : `${req.user.username} changed dispatch request #${id} to ${nextStatus}.`;
+      await addAuditLog(req.user.id, req.user.username, auditAction, auditDetails, current.incident_id);
     }
 
     broadcastWebSocketMessage("DISPATCH_UPDATED", request, [1, 2, 3]);
+    if (updatedIncident) broadcastWebSocketMessage("INCIDENT_UPDATED", updatedIncident, [1, 2, 3]);
     res.json(request);
   } catch (error) {
     console.error("[Database Error] Dispatch request update failed", error);
@@ -1793,6 +2003,7 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
 
     let newIncidentId: number;
     let detectionId: number;
+    let incidentCreatedAudit: AuditLog | undefined;
 
     // 1. Persist the incident and its related records together when PostgreSQL is enabled.
     if (pool) {
@@ -1815,6 +2026,14 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
           [newIncidentId, model_name || "VisionEngine", confidence_score, JSON.stringify(metadata || {}), evidence_image || null, now]
         );
         detectionId = detectionResult.rows[0].id;
+
+        const creationAudit = await client.query(
+          `INSERT INTO audit_logs (user_id, incident_id, action, details, timestamp)
+           VALUES (NULL, $1, 'INCIDENT_CREATED', $2, $3)
+           RETURNING id, user_id, incident_id, action, details, timestamp`,
+          [newIncidentId, `Incident #${newIncidentId} created from ${incident_type || "Threat Detected"} on Camera #${cam.id}.`, now]
+        );
+        incidentCreatedAudit = { ...creationAudit.rows[0], username: "SYSTEM_ENGINE" };
 
         for (const alert of outboundAlerts) {
           const alertResult = await client.query(
@@ -1886,7 +2105,24 @@ app.post("/api/detections/webhook", requireWebhookAuth, async (req, res) => {
     alerts.unshift(...outboundAlerts);
 
     // 5. Audit Log
-    await addAuditLog(null, "SYSTEM_ENGINE", "DETECTION_TRIGGERED", `Camera #${cam.id} detected ${incident_type} (${(confidence_score * 100).toFixed(1)}% conf)`);
+    if (incidentCreatedAudit) {
+      auditLogs.unshift(incidentCreatedAudit);
+    } else {
+      await addAuditLog(
+        null,
+        "SYSTEM_ENGINE",
+        "INCIDENT_CREATED",
+        `Incident #${newIncidentId} created from ${incident_type || "Threat Detected"} on Camera #${cam.id}.`,
+        newIncidentId,
+      );
+    }
+    await addAuditLog(
+      null,
+      "SYSTEM_ENGINE",
+      "DETECTION_TRIGGERED",
+      `Camera #${cam.id} detected ${incident_type} (${(confidence_score * 100).toFixed(1)}% conf)`,
+      newIncidentId,
+    );
 
     // 6. Broadcast to all Connected WebSockets
     const payload = {
@@ -2007,7 +2243,7 @@ app.get("/api/audit-logs", requireAuth, requirePermission('audit_logs'), async (
   if (!pool) return res.json(auditLogs);
   try {
     const result = await pool.query(
-      `SELECT a.id, a.user_id, u.username, a.action, a.details, a.timestamp
+      `SELECT a.id, a.user_id, a.incident_id, u.username, a.action, a.details, a.timestamp
        FROM audit_logs a
        LEFT JOIN users u ON u.id = a.user_id
        ORDER BY a.timestamp DESC

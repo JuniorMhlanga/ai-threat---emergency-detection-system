@@ -9,20 +9,23 @@ interface DispatchQueueProps {
 }
 
 const nextStatus: Partial<Record<DispatchStatus, DispatchStatus>> = {
-  requested: 'assigned',
-  assigned: 'en_route',
+  requested: 'dispatched',
+  assigned: 'dispatched',
+  dispatched: 'en_route',
   en_route: 'completed',
 };
 
 const nextStatusLabel: Partial<Record<DispatchStatus, string>> = {
-  requested: 'Assign responder',
-  assigned: 'Mark en route',
+  requested: 'Mark as dispatched',
+  assigned: 'Mark as dispatched',
+  dispatched: 'Mark en route',
   en_route: 'Complete response',
 };
 
 const statusClass: Record<DispatchStatus, string> = {
   requested: 'text-amber-300',
   assigned: 'text-sky-300',
+  dispatched: 'text-emerald-300',
   en_route: 'text-orange-300',
   completed: 'text-emerald-300',
   cancelled: 'text-slate-400',
@@ -75,7 +78,7 @@ export const DispatchQueue: React.FC<DispatchQueueProps> = ({ requests, canManag
 
                 <div className="flex flex-col items-end gap-2">
                   <span className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase ${statusClass[request.status]}`}>
-                    {request.status === 'completed' ? <Check className="h-3 w-3" /> : <Clock3 className="h-3 w-3" />}
+                    {request.status === 'completed' || request.status === 'dispatched' ? <Check className="h-3 w-3" /> : <Clock3 className="h-3 w-3" />}
                     {request.status.replace('_', ' ')}
                   </span>
                   {canManage && next && (
@@ -106,7 +109,7 @@ export const DispatchQueue: React.FC<DispatchQueueProps> = ({ requests, canManag
 
     <p className="mt-3 flex items-center gap-1 text-[10px] text-amber-300/80">
       <ShieldAlert className="h-3 w-3" />
-      Internal queue only; connect an approved Police/Ambulance integration for real-world dispatch.
+      Dispatch status records dispatcher confirmation only; this prototype does not contact Police or Ambulance services.
     </p>
   </section>
 );

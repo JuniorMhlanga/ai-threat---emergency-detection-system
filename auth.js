@@ -1,8 +1,8 @@
 export const ROLE_PERMISSIONS = {
-  1: ['dashboard', 'cameras', 'incidents', 'ai_lab', 'audit_logs', 'dispatch', 'dispatch_manage', 'acknowledge', 'resolve'],
-  2: ['dashboard', 'cameras', 'incidents', 'dispatch', 'acknowledge', 'resolve'],
-  3: ['dashboard', 'incidents', 'dispatch', 'dispatch_manage'],
-  4: ['dashboard', 'audit_logs'],
+  1: ['dashboard', 'cameras', 'incidents', 'ai_lab', 'audit_logs', 'dispatch_request', 'dispatch_view', 'dispatch_manage', 'acknowledge', 'resolve'],
+  2: ['dashboard', 'cameras', 'incidents', 'dispatch_request', 'dispatch_view', 'acknowledge'],
+  3: ['dashboard', 'incidents', 'dispatch_view', 'dispatch_manage'],
+  4: ['dashboard', 'incidents', 'audit_logs'],
 };
 
 const CAMERA_BROADCAST_USERS = new Set(['admin', 'officer_john']);

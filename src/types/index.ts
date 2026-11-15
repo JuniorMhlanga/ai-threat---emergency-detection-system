@@ -43,9 +43,11 @@ export interface Incident {
   severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
   camera_id: number;
   camera_location?: string;
-  response_status: 'unacknowledged' | 'acknowledged' | 'in_progress' | 'resolved' | 'false_alarm';
+  response_status: 'unacknowledged' | 'acknowledged' | 'pending' | 'in_progress' | 'resolved' | 'false_alarm';
   acknowledged_by?: string;
   acknowledged_at?: string;
+  dispatch_responder_type?: ResponderType | null;
+  dispatch_status?: DispatchStatus | null;
   detection?: Detection | null;
 }
 
@@ -62,14 +64,19 @@ export interface Alert {
 export interface AuditLog {
   id: number;
   user_id: number | null;
+  incident_id?: number | null;
   username?: string;
   action: string;
   details: string;
   timestamp: string;
 }
 
+export interface IncidentTimelineEvent extends AuditLog {
+  incident_id: number;
+}
+
 export type ResponderType = 'Police' | 'Ambulance';
-export type DispatchStatus = 'requested' | 'assigned' | 'en_route' | 'completed' | 'cancelled';
+export type DispatchStatus = 'requested' | 'assigned' | 'dispatched' | 'en_route' | 'completed' | 'cancelled';
 
 export interface DispatchRequest {
   id: number;

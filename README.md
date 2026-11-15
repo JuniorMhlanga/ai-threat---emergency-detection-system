@@ -8,12 +8,21 @@ Core Capabilities
 
 - Camera viewing: The browser can display the local webcam for seeded `laptop://default` camera entries. On login, `admin` and `officer_john` are prompted to allow camera access; with permission, the first active laptop camera sends JPEG frames to the AI engine. Other camera URLs are not played by the current browser UI; a browser-compatible stream integration (such as WebRTC or HLS) is needed to display them.
 - AI detection: The Python engine can process a configured video source or the authenticated browser-camera frames supplied by `admin` and `officer_john`. It uses `models/model.pt` for `pistol`, `rifle`, and `shotgun`, plus the bundled `ai_engine/yolov8n.pt` COCO model for its `knife` class. These models cover different labels; a successful load does not establish detection accuracy. See [AI engine setup and verification](#ai-engine-setup-and-verification).
-- Incident management: Detection webhook events can be stored in PostgreSQL (or temporary in-memory mode), reviewed, acknowledged, and resolved as false alarms or incidents. Manual test detections are simulations, not AI predictions.
+- Incident management: Detection webhook events can be stored in PostgreSQL (or temporary in-memory mode), reviewed, acknowledged, and resolved as false alarms or incidents. Each incident has a linked, chronological timeline. Manual test detections are simulations, not AI predictions.
 - Live dashboard updates: The backend broadcasts incident and camera events over WebSockets after validating the user's dashboard permission.
 - Evidence and audit: Detection payloads may include an evidence frame. Incident actions and selected system events are recorded in the audit log.
 - Reporting: The administrator incident report can be downloaded as CSV or opened in the browser print dialog to print or save as PDF.
 - Notifications: SMS and WhatsApp sending require valid Twilio configuration and recipients. Email alerts use the configured SMTP relay.
-- Dispatch: Security officers and admins can create Police or Ambulance requests against an incident. Fall/collapse incidents default to Ambulance; weapon incidents default to Police. Requests persist in the dispatch queue and audit log, and dispatchers receive live in-app notifications and can update request status. This prototype does not contact real emergency services.
+- Dispatch: Security officers acknowledge an incident and submit a Police or Ambulance request; dispatchers record when a responder is dispatched. A successful dispatch marks the incident `pending` until an administrator resolves it. Auditors can review incidents and their full timelines read-only. Dispatch status is an internal record only; this prototype does not contact real emergency services.
+
+### Incident response roles and lifecycle
+
+- **Security Officer:** acknowledges an unacknowledged incident and submits a Police or Ambulance request to the dispatcher queue. Security cannot resolve incidents.
+- **Dispatcher:** views and manages requests, records a request as dispatched, and can update its en-route/completed status. A dispatch request must follow incident acknowledgement.
+- **Admin:** reviews the incident timeline and is the only role permitted to resolve a case or mark it as a false alarm.
+- **Auditor:** read-only access to the incident list, per-incident timeline, and audit log.
+
+The incident status becomes `pending` when the dispatcher records a successful dispatch. The queue shows the responder type and dispatch status; the status does not mean an external agency was contacted.
 
 ---
 
@@ -23,7 +32,7 @@ Operational Architecture
 2. Detection event: Weapon detections use supported weapon labels from the configured model; fall detections use a pose-based heuristic. The AI Lab and camera test buttons can also create simulated detections.
 3. Incident recording: The backend validates the camera reference and stores incident, detection, evidence, and alert records in PostgreSQL when configured.
 4. Dashboard update: WebSockets notify connected dashboards of new incidents and status changes.
-5. Operator review: Authorized users can acknowledge and resolve incidents. Dispatch requests are saved to PostgreSQL, broadcast to dispatcher dashboards, and tracked through assignment, en-route, and completion. No external responder is contacted by this prototype.
+5. Operator review: Security acknowledges incidents and submits responder requests. Dispatchers record the dispatch and track its progress; the case remains pending until an administrator resolves it. Every step is linked to the incident timeline. No external responder is contacted by this prototype.
 
 ---
 
@@ -240,11 +249,12 @@ The PostgreSQL schema in `schema.sql` supports the platform’s core operational
 - `roles`: `(id, name, description)`
 - `users`: `(id, username, password_hash, role_id, created_at)`
 - `cameras`: `(id, location, stream_url, status, created_at)`
-- `incidents`: `(id, incident_type, timestamp, severity, camera_id, response_status)`
+- `incidents`: `(id, incident_type, timestamp, severity, camera_id, response_status, acknowledged_by, acknowledged_at)`
 - `detections`: `(id, incident_id, model_name, confidence_score, metadata, evidence_image_path TEXT, created_at)`
 - `alerts`: `(id, incident_id, notification_channel, delivery_time, status, provider_message_sid, error_message)`
 - `alert_recipients`: `(id, alert_id, user_id, status)`
-- `audit_logs`: `(id, user_id, action, details, timestamp)`
+- `audit_logs`: `(id, user_id, incident_id, action, details, timestamp)`
+- `dispatch_requests`: `(id, incident_id, responder_type, status, requested_by, handled_by, notes, created_at, updated_at)`
 
 ---
 
@@ -264,14 +274,15 @@ Camera Management
 
 Incident Handling
 - `GET /api/incidents`: Retrieves incident records with filtering options.
+- `GET /api/incidents/:id/timeline`: Retrieves the chronological, read-only event history for authorized incident viewers, including auditors.
 - `POST /api/detections/webhook`: Receives detection events from monitoring services.
-- `PATCH /api/incidents/:id/acknowledge`: Marks an incident as acknowledged by operational staff.
-- `PATCH /api/incidents/:id/resolve`: Resolves the case or marks it as false alarm.
+- `PATCH /api/incidents/:id/acknowledge`: Marks an unacknowledged incident as acknowledged by Security.
+- `PATCH /api/incidents/:id/resolve`: Resolves the case or marks it as a false alarm; Admin-only.
 
 Dispatch
-- `GET /api/dispatch`: Returns the shared dispatch queue to dispatch-authorized users.
-- `POST /api/dispatch`: Persists a Police or Ambulance request, optionally linked to an incident.
-- `PATCH /api/dispatch/:id`: Allows dispatchers and admins to assign, mark en route, complete, or cancel a request.
+- `GET /api/dispatch`: Returns the shared dispatch queue to Security, dispatchers, and admins.
+- `POST /api/dispatch`: Allows Security to submit an acknowledged incident's Police or Ambulance request.
+- `PATCH /api/dispatch/:id`: Allows dispatchers to record a request as dispatched, en route, completed, or cancelled. Marking it dispatched sets its incident status to pending.
   Dispatch-request records are created automatically at startup for existing PostgreSQL databases; `schema.sql` also includes the table for fresh installations.
 
 Monitoring & Reporting

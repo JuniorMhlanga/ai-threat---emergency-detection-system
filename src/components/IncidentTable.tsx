@@ -79,6 +79,7 @@ export const IncidentTable: React.FC<IncidentTableProps> = ({
               <option value="ALL">All statuses</option>
               <option value="unacknowledged">Unacknowledged</option>
               <option value="acknowledged">Acknowledged</option>
+              <option value="pending">Pending</option>
               <option value="in_progress">In progress</option>
               <option value="resolved">Resolved</option>
               <option value="false_alarm">False alarm</option>
@@ -158,16 +159,25 @@ export const IncidentTable: React.FC<IncidentTableProps> = ({
                       {det ? `${(det.confidence_score * 100).toFixed(1)}%` : '92.0%'}
                     </td>
 
-                    <td className="py-3 px-4 uppercase text-[10px] font-bold">
-                      <span className={`px-2 py-0.5 rounded-full ${
+                    <td className="py-3 px-4 text-[10px] font-bold">
+                      <div className="flex flex-col items-start gap-1">
+                        <span className={`px-2 py-0.5 rounded-full uppercase ${
                         inc.response_status === 'unacknowledged'
                           ? 'bg-red-950 text-red-400 border border-red-800'
                           : inc.response_status === 'acknowledged'
                           ? 'bg-amber-950 text-amber-400 border border-amber-800'
+                          : inc.response_status === 'pending' || inc.response_status === 'in_progress'
+                          ? 'bg-violet-950 text-violet-300 border border-violet-800'
                           : 'bg-emerald-950 text-emerald-400 border border-emerald-800'
                       }`}>
                         {inc.response_status.replace('_', ' ')}
-                      </span>
+                        </span>
+                        {inc.dispatch_responder_type && inc.dispatch_status && (
+                          <span className="text-[9px] font-medium normal-case text-slate-400">
+                            {inc.dispatch_responder_type} {inc.dispatch_status === 'dispatched' ? 'dispatched' : inc.dispatch_status.replace('_', ' ')}
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     <td className="py-3 px-4 text-slate-400 font-mono text-[11px]">{new Date(inc.timestamp).toLocaleString()}</td>

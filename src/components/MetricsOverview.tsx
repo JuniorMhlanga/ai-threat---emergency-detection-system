@@ -41,7 +41,7 @@ export const MetricsOverview: React.FC<MetricsOverviewProps> = ({ summary, onFil
           <span className="text-2xl font-bold text-slate-100">{summary.total_incidents}</span>
           {summary.unacknowledged_incidents > 0 && (
             <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-red-950 text-red-400 border border-red-800/60">
-              {summary.unacknowledged_incidents} Pending
+              {summary.unacknowledged_incidents} Unacknowledged
             </span>
           )}
         </div>
