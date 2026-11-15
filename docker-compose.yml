@@ -2,7 +2,6 @@ services:
   # 1. PostgreSQL Database Service
   postgres:
     image: postgres:15-alpine
-    container_name: threat_detection_db
     restart: always
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-threat_detection_db}
