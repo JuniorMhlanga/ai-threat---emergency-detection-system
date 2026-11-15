@@ -15,6 +15,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ai_engine"))
 from main import (
     AIFrameRequestHandler,
+    DEFAULT_KNIFE_MODEL_PATH,
     DEFAULT_WEAPON_MODEL_PATH,
     ThreatDetectionEngine,
     WEBHOOK_SECRET,
@@ -46,10 +47,23 @@ class MockLegacyWeaponModel:
         return SimpleNamespace(pred=[np.array([[10, 20, 30, 40, 0.95, 0]], dtype=float)])
 
 
+class MockKnifeModel:
+    names = {43: "knife"}
+
+    def __call__(self, frame, verbose=False):
+        return [SimpleNamespace(boxes=[MockBox(0.65, 43)])]
+
+
 class WeaponDetectionTests(unittest.TestCase):
     def test_bundled_weapon_checkpoint_is_the_default(self):
         with patch.dict("os.environ", {}, clear=True):
             self.assertEqual(configured_weapon_model_path(), str(DEFAULT_WEAPON_MODEL_PATH))
+
+    def test_bundled_knife_checkpoint_exists(self):
+        self.assertTrue(DEFAULT_KNIFE_MODEL_PATH.is_file())
+
+    def test_knife_class_name_is_supported(self):
+        self.assertEqual(supported_weapon_labels(MockKnifeModel.names), ["knife"])
 
     def test_explicit_model_path_takes_precedence(self):
         with patch.dict("os.environ", {"WEAPON_MODEL_PATH": "custom.pt", "YOLO_MODEL_PATH": "legacy.pt"}, clear=True):
@@ -70,15 +84,24 @@ class WeaponDetectionTests(unittest.TestCase):
     def test_person_class_is_not_reported_as_a_weapon(self):
         engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
         engine.yolo_model = MockWeaponModel()
+        engine.knife_model = None
+        engine.weapon_model_name = "model.pt"
 
         detections = engine.detect_weapons_yolo(SimpleNamespace(shape=(480, 640, 3)))
 
-        self.assertEqual([detection["label"] for detection in detections], ["Handgun"])
+        self.assertEqual(detections, [{
+            "label": "Handgun",
+            "conf": 0.95,
+            "bbox": [10, 20, 30, 40],
+            "model_name": "model.pt",
+        }])
 
     def test_legacy_yolov5_results_are_normalized(self):
         engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
         engine.yolo_model = MockLegacyWeaponModel()
         engine.yolo_backend = "yolov5"
+        engine.knife_model = None
+        engine.weapon_model_name = "legacy.pt"
 
         detections = engine.detect_weapons_yolo(SimpleNamespace(shape=(480, 640, 3)))
 
@@ -86,11 +109,26 @@ class WeaponDetectionTests(unittest.TestCase):
             "label": "Pistol",
             "conf": 0.95,
             "bbox": [10, 20, 30, 40],
+            "model_name": "legacy.pt",
         }])
+
+    def test_weapon_and_knife_models_both_contribute_detections(self):
+        engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
+        engine.yolo_model = MockWeaponModel()
+        engine.yolo_backend = "ultralytics"
+        engine.weapon_model_name = "model.pt"
+        engine.knife_model = MockKnifeModel()
+        engine.knife_model_name = "yolov8n.pt"
+
+        detections = engine.detect_weapons_yolo(SimpleNamespace(shape=(480, 640, 3)))
+
+        self.assertEqual([detection["label"] for detection in detections], ["Handgun", "Knife"])
+        self.assertEqual([detection["model_name"] for detection in detections], ["model.pt", "yolov8n.pt"])
 
     def test_weapon_detection_is_disabled_without_a_configured_model(self):
         engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)
         engine.yolo_model = None
+        engine.knife_model = None
 
         self.assertEqual(engine.detect_weapons_yolo(object()), [])
 
@@ -133,6 +171,7 @@ class FrameProcessingTests(unittest.TestCase):
             "label": "Pistol",
             "conf": 0.95,
             "bbox": [10, 20, 30, 40],
+            "model_name": "test-model",
         }])
         engine.detect_fall_posenet = Mock(return_value=None)
         engine.draw_annotations = Mock(side_effect=lambda frame, weapons, fall, camera_id: frame)
@@ -145,6 +184,7 @@ class FrameProcessingTests(unittest.TestCase):
         engine.draw_annotations.assert_called_once_with(frame, engine.detect_weapons_yolo.return_value, None, 7)
         engine.send_webhook_alert.assert_called_once()
         self.assertEqual(engine.send_webhook_alert.call_args.kwargs["camera_id"], 7)
+        self.assertEqual(engine.send_webhook_alert.call_args.kwargs["model_name"], "test-model")
 
     def test_browser_source_waits_for_uploaded_frames(self):
         engine = ThreatDetectionEngine.__new__(ThreatDetectionEngine)

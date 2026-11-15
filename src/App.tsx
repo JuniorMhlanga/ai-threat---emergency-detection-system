@@ -33,6 +33,7 @@ export default function App() {
   const [emergencyAlertMsg, setEmergencyAlertMsg] = useState<string | null>(null);
   const [incidentActionError, setIncidentActionError] = useState<string | null>(null);
   const [reportExportError, setReportExportError] = useState<string | null>(null);
+  const [dataLoadError, setDataLoadError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const inactivityTimeoutRef = useRef<number | null>(null);
@@ -91,6 +92,26 @@ export default function App() {
         hasAccess('dispatch') ? fetch('/api/dispatch', { headers }) : Promise.resolve(null),
       ]);
 
+      const failures: string[] = [];
+      const describeFailure = async (label: string, response: Response) => {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const data = await response.json();
+          if (typeof data?.error === 'string') detail = data.error;
+          else if (typeof data?.message === 'string') detail = data.message;
+        } catch {
+          // Keep the HTTP status when the server does not return JSON.
+        }
+        failures.push(`${label}: ${detail}`);
+      };
+
+      if (!sumRes.ok) await describeFailure('Dashboard summary', sumRes);
+      if (camRes && !camRes.ok) await describeFailure('Camera list', camRes);
+      if (incRes && !incRes.ok) await describeFailure('Incident list', incRes);
+      if (logRes && !logRes.ok) await describeFailure('Audit log', logRes);
+      if (dispatchRes && !dispatchRes.ok) await describeFailure('Dispatch queue', dispatchRes);
+      setDataLoadError(failures.length ? `Some system data could not be loaded. ${failures.join(' ')}` : null);
+
       const dashboardSummary: DashboardSummary | null = sumRes.ok ? await sumRes.json() : null;
       if (dashboardSummary) {
         setSummary(dashboardSummary);
@@ -127,6 +148,8 @@ export default function App() {
       }
     } catch (err) {
       console.error('Failed to load API data:', err);
+      const detail = err instanceof Error ? err.message : 'Unexpected network error.';
+      setDataLoadError(`Could not load system data. Check that the backend is running and your connection is available. ${detail}`);
     }
   };
 
@@ -239,6 +262,7 @@ export default function App() {
     let active = true;
     let sendingFrame = false;
     let retryAfter = 0;
+    let retryDelayMs = 1000;
     let intervalId: number | null = null;
     const uploadFrame = () => {
       if (!active || sendingFrame || Date.now() < retryAfter ||
@@ -276,10 +300,12 @@ export default function App() {
             const result = await response.json().catch(() => null);
             throw new Error(result?.error || `AI engine returned ${response.status}`);
           }
+          retryDelayMs = 1000;
           setCameraBroadcastMessage(`Camera ${broadcastCameraId} is broadcasting to the AI engine.`);
         }).catch((error: unknown) => {
           if (active) {
-            retryAfter = Date.now() + 3000;
+            retryAfter = Date.now() + retryDelayMs;
+            retryDelayMs = Math.min(retryDelayMs * 2, 30000);
             setCameraBroadcastMessage(
               error instanceof Error ? `AI camera broadcast failed: ${error.message}` : 'AI camera broadcast failed.'
             );
@@ -321,9 +347,13 @@ export default function App() {
         body: JSON.stringify(loginForm),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok) {
-        setLoginError(data.error || 'Unable to sign in');
+        setLoginError(typeof data?.error === 'string' ? data.error : `Sign-in failed (HTTP ${res.status}).`);
+        return;
+      }
+      if (!data || typeof data.token !== 'string' || !data.user) {
+        setLoginError('The sign-in service returned an invalid response. Please contact the system administrator.');
         return;
       }
 
@@ -332,7 +362,9 @@ export default function App() {
       setCurrentUser(user);
       setAccessToken(token);
     } catch (error) {
-      setLoginError('Login failed. Please try again.');
+      console.error('Sign-in request failed:', error);
+      const detail = error instanceof Error ? error.message : 'Unexpected network error.';
+      setLoginError(`Could not reach the sign-in service. Check that the app server is running and try again. ${detail}`);
     }
   };
 
@@ -355,6 +387,7 @@ export default function App() {
     setAuditLogs([]);
     setEmergencyAlertMsg(null);
     setIncidentActionError(null);
+    setDataLoadError(null);
     setLoginForm({ username: '', password: '' });
     setLoginError('');
     localStorage.removeItem('smart-cctv-user');
@@ -1158,6 +1191,15 @@ export default function App() {
       {canBroadcastCurrentCamera && cameraBroadcastMessage && (
         <div role="status" className="border-b border-blue-800 bg-blue-950/70 px-4 py-2 text-xs text-blue-200">
           {cameraBroadcastMessage}
+        </div>
+      )}
+
+      {dataLoadError && (
+        <div role="alert" className="flex items-center justify-between gap-4 border-b border-amber-800 bg-amber-950 px-4 py-2 text-xs text-amber-200">
+          <span>{dataLoadError}</span>
+          <button type="button" onClick={() => setDataLoadError(null)} className="text-amber-200 hover:text-white" aria-label="Dismiss data loading error">
+            ✕
+          </button>
         </div>
       )}
 

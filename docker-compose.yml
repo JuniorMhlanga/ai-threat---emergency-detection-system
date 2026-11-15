@@ -94,6 +94,7 @@ services:
       WEBHOOK_URL: http://backend:3000/api/detections/webhook
       AI_SOURCE: ${AI_SOURCE:-browser}
       CONF_THRESHOLD_WEAPON: "0.80"
+      CONF_THRESHOLD_KNIFE: ${CONF_THRESHOLD_KNIFE:-0.50}
       CONF_THRESHOLD_FALL: "0.80"
       CAMERA_ID: ${CAMERA_ID:-1}
       AI_STREAM_HOST: 0.0.0.0

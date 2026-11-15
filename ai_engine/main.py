@@ -5,9 +5,9 @@ AI Inference Engine for Real-Time Threat & Emergency Detection
 =============================================================================
 This module processes configured video feeds or authenticated browser JPEG frames.
 It runs:
-  1. The configured or bundled weapon model for weapon detection.
-  2. PoseNet / MediaPipe pose analysis for Fall & Collapse detection.
-  3. Webhook notifier sending detection payloads to Express backend.
+  1. The configured weapon model plus a COCO knife detector.
+  2. MediaPipe pose analysis for Fall & Collapse detection.
+  3. A webhook notifier for detections.
 =============================================================================
 """
 
@@ -50,11 +50,13 @@ logging.basicConfig(
 DEFAULT_WEBHOOK_URL = os.getenv("WEBHOOK_URL", "http://localhost:3000/api/detections/webhook")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "ai_engine_secret_key")
 CONF_THRESHOLD_WEAPON = float(os.getenv("CONF_THRESHOLD_WEAPON", "0.80"))
+CONF_THRESHOLD_KNIFE = float(os.getenv("CONF_THRESHOLD_KNIFE", "0.50"))
 CONF_THRESHOLD_FALL = float(os.getenv("CONF_THRESHOLD_FALL", "0.80"))
 CAMERA_ID = int(os.getenv("CAMERA_ID", "1"))
 DEFAULT_SOURCE = os.getenv("AI_SOURCE", "0")
 POSE_MODEL_PATH = os.getenv("POSE_MODEL_PATH", "/models/pose_landmarker_lite.task")
 DEFAULT_WEAPON_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "model.pt"
+DEFAULT_KNIFE_MODEL_PATH = Path(__file__).resolve().parent / "yolov8n.pt"
 WEAPON_CLASS_NAMES = {"firearm", "gun", "handgun", "knife", "pistol", "rifle", "shotgun", "weapon"}
 
 
@@ -103,6 +105,8 @@ class ThreatDetectionEngine:
         self.yolo_model = None
         self.yolo_backend = None
         self.weapon_model_name = "WeaponDetector"
+        self.knife_model = None
+        self.knife_model_name = DEFAULT_KNIFE_MODEL_PATH.name
         self.pose_model = None
         self.pose_backend = None
         self.pose_frame_timestamp_ms = 0
@@ -182,6 +186,38 @@ class ThreatDetectionEngine:
                 DEFAULT_WEAPON_MODEL_PATH,
             )
 
+        primary_labels = {
+            label.lower()
+            for label in supported_weapon_labels(self.yolo_model.names)
+        } if self.yolo_model else set()
+        if "knife" in primary_labels:
+            logging.info("Knife detection enabled using %s.", self.weapon_model_name)
+        elif not DEFAULT_KNIFE_MODEL_PATH.is_file():
+            logging.error("Knife detection is disabled because the model was not found at %s.", DEFAULT_KNIFE_MODEL_PATH)
+        else:
+            try:
+                from ultralytics import YOLO
+
+                knife_model = YOLO(str(DEFAULT_KNIFE_MODEL_PATH))
+                knife_labels = {label.lower() for label in supported_weapon_labels(knife_model.names)}
+                if "knife" not in knife_labels:
+                    logging.error(
+                        "Knife detection is disabled because %s has no supported knife label.",
+                        DEFAULT_KNIFE_MODEL_PATH,
+                    )
+                else:
+                    self.knife_model = knife_model
+                    logging.info(
+                        "Knife detection enabled using %s; labels: %s",
+                        DEFAULT_KNIFE_MODEL_PATH,
+                        ", ".join(sorted(knife_labels)),
+                    )
+            except Exception:
+                logging.exception(
+                    "Knife detection is disabled because %s could not be loaded.",
+                    DEFAULT_KNIFE_MODEL_PATH,
+                )
+
         # Prefer MediaPipe Tasks, which is the supported API in current releases.
         try:
             import mediapipe as mp
@@ -216,40 +252,67 @@ class ThreatDetectionEngine:
         except Exception as e:
             logging.warning(f"Fall detection is disabled because the MediaPipe pose model could not be loaded: {e}")
 
-    def detect_weapons_yolo(self, frame):
-        """
-        Runs weapon detection (handgun, knife, rifle).
-        Returns list of detections: [{'label': str, 'conf': float, 'bbox': [x1,y1,x2,y2]}]
-        """
-        if not self.yolo_model:
+    def _detect_model_weapons(
+        self,
+        model,
+        backend,
+        frame,
+        allowed_classes,
+        model_name,
+        confidence_threshold=CONF_THRESHOLD_WEAPON,
+    ):
+        if not model:
             return []
-
         detections = []
-        if getattr(self, "yolo_backend", "ultralytics") == "yolov5":
-            predictions = self.yolo_model(frame, size=640).pred[0]
+        if backend == "yolov5":
+            predictions = model(frame, size=640).pred[0]
             predictions = predictions.tolist()
             boxes = [
                 (int(row[5]), float(row[4]), list(map(int, row[:4])))
                 for row in predictions
             ]
         else:
-            results = self.yolo_model(frame, verbose=False)[0]
+            results = model(frame, verbose=False)[0]
             boxes = [
                 (int(box.cls[0]), float(box.conf[0]), list(map(int, box.xyxy[0])))
                 for box in results.boxes
             ]
 
-        weapon_classes = {"firearm", "gun", "handgun", "knife", "pistol", "rifle", "shotgun", "weapon"}
         for cls_id, conf, bbox in boxes:
-            names = self.yolo_model.names
+            names = model.names
             label = names.get(cls_id, f"Class {cls_id}") if isinstance(names, dict) else names[cls_id]
             label_words = set(re.findall(r"[a-z]+", label.lower()))
-            if conf >= CONF_THRESHOLD_WEAPON and weapon_classes.intersection(label_words):
+            if conf >= confidence_threshold and allowed_classes.intersection(label_words):
                 detections.append({
                     "label": label.title(),
                     "conf": round(conf, 3),
-                    "bbox": bbox
+                    "bbox": bbox,
+                    "model_name": model_name,
                 })
+        return detections
+
+    def detect_weapons_yolo(self, frame):
+        """
+        Detect supported weapons using the configured model and the COCO knife model.
+        Returns detections with label, confidence, bounding box, and source model.
+        """
+        detections = self._detect_model_weapons(
+            self.yolo_model,
+            getattr(self, "yolo_backend", "ultralytics"),
+            frame,
+            WEAPON_CLASS_NAMES,
+            getattr(self, "weapon_model_name", "WeaponDetector"),
+        )
+        knife_model = getattr(self, "knife_model", None)
+        if knife_model:
+            detections.extend(self._detect_model_weapons(
+                knife_model,
+                "ultralytics",
+                frame,
+                {"knife"},
+                self.knife_model_name,
+                CONF_THRESHOLD_KNIFE,
+            ))
         return detections
 
     def detect_fall_posenet(self, frame):
@@ -396,7 +459,7 @@ class ThreatDetectionEngine:
             for detection in weapon_dets:
                 self.send_webhook_alert(
                     incident_type="Weapon Detected",
-                    model_name=self.weapon_model_name,
+                    model_name=detection["model_name"],
                     conf=detection["conf"],
                     bbox=detection["bbox"],
                     frame=annotated_frame,
@@ -528,7 +591,7 @@ if __name__ == "__main__":
     parser.add_argument("--camera_id", type=int, default=CAMERA_ID, help="Camera ID in Postgres database")
     parser.add_argument("--stream-host", default=os.getenv("AI_STREAM_HOST", "127.0.0.1"), help="Private browser-frame listener bind address")
     parser.add_argument("--stream-port", type=int, default=int(os.getenv("AI_STREAM_PORT", "8002")), help="Browser-frame listener port")
-    parser.add_argument("--check-model", action="store_true", help="Load the weapon model and run a test-frame inference, then exit")
+    parser.add_argument("--check-model", action="store_true", help="Load weapon and knife models and run test-frame inference, then exit")
     args = parser.parse_args()
 
     # Convert numeric camera index if int
@@ -539,15 +602,24 @@ if __name__ == "__main__":
         if engine.yolo_model is None or engine.yolo_backend is None:
             logging.error("Weapon model check failed: no supported weapon model is loaded.")
             raise SystemExit(2)
+        primary_labels = {label.lower() for label in supported_weapon_labels(engine.yolo_model.names)}
+        if not (primary_labels - {"knife"}) or not (engine.knife_model or "knife" in primary_labels):
+            logging.error("Weapon model check failed: both weapon and knife detection models must be available.")
+            raise SystemExit(2)
         try:
             detections = engine.detect_weapons_yolo(np.zeros((640, 640, 3), dtype=np.uint8))
         except Exception:
             logging.exception("Weapon model check failed during test-frame inference.")
             raise SystemExit(2)
+        labels = sorted(primary_labels | (
+            {label.lower() for label in supported_weapon_labels(engine.knife_model.names)}
+            if engine.knife_model else set()
+        ))
         logging.info(
-            "Weapon model check passed: backend=%s, labels=%s, test-frame detections=%d",
+            "Weapon and knife model check passed: models=%s, backend=%s, labels=%s, test-frame detections=%d",
+            ", ".join(name for name in (engine.weapon_model_name, engine.knife_model_name if engine.knife_model else None) if name),
             engine.yolo_backend,
-            ", ".join(supported_weapon_labels(engine.yolo_model.names)),
+            ", ".join(labels),
             len(detections),
         )
         raise SystemExit(0)

@@ -12,6 +12,7 @@ WORKDIR /app
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+COPY yolov8n.pt .
 COPY main.py .
 COPY models ./models
 COPY utils ./utils

@@ -7,7 +7,7 @@ A prototype security-monitoring application that combines a React dashboard, an 
 Core Capabilities
 
 - Camera viewing: The browser can display the local webcam for seeded `laptop://default` camera entries. On login, `admin` and `officer_john` are prompted to allow camera access; with permission, the first active laptop camera sends JPEG frames to the AI engine. Other camera URLs are not played by the current browser UI; a browser-compatible stream integration (such as WebRTC or HLS) is needed to display them.
-- AI detection: The Python engine can process a configured video source or the authenticated browser-camera frames supplied by `admin` and `officer_john`. The bundled `models/model.pt` has `pistol`, `rifle`, and `shotgun` labels and loads using the matching YOLOv7 architecture vendored under `ai_engine/models` and `ai_engine/utils`. A successful load does not establish weapon-detection accuracy; see [AI engine setup and verification](#ai-engine-setup-and-verification).
+- AI detection: The Python engine can process a configured video source or the authenticated browser-camera frames supplied by `admin` and `officer_john`. It uses `models/model.pt` for `pistol`, `rifle`, and `shotgun`, plus the bundled `ai_engine/yolov8n.pt` COCO model for its `knife` class. These models cover different labels; a successful load does not establish detection accuracy. See [AI engine setup and verification](#ai-engine-setup-and-verification).
 - Incident management: Detection webhook events can be stored in PostgreSQL (or temporary in-memory mode), reviewed, acknowledged, and resolved as false alarms or incidents. Manual test detections are simulations, not AI predictions.
 - Live dashboard updates: The backend broadcasts incident and camera events over WebSockets after validating the user's dashboard permission.
 - Evidence and audit: Detection payloads may include an evidence frame. Incident actions and selected system events are recorded in the audit log.
@@ -92,7 +92,7 @@ For the currently verified pgAdmin-managed database:
 2. From the project root, run `npm run dev` and open `http://localhost:3000`. If running the AI engine locally, configure the same `WEBHOOK_SECRET` in `.env`.
 3. Sign in with an account already provisioned in the database. The isolated development seed uses `admin` / `admin123`; do not use these credentials in a shared or production deployment.
 4. Configure real camera stream URLs before relying on live monitoring; the sample camera records use `laptop://default` placeholders.
-5. To verify the bundled weapon checkpoint loads and runs inference, activate the Python 3.10 environment and run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model`. The engine uses `models/model.pt` by default; `WEAPON_MODEL_PATH` can override it. Run the normal engine command with a real camera/video source for live processing.
+5. To verify both bundled detection models load and run inference, activate the Python 3.10 environment and run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model`. The engine uses `models/model.pt` for weapon classes and automatically loads `ai_engine/yolov8n.pt` as a knife-only supplement. `WEAPON_MODEL_PATH` can override the weapon checkpoint. Run the normal engine command with a real camera/video source for live processing.
 6. Configure valid Gemini, Twilio, or SMTP credentials only if you intend to use the corresponding integrations; placeholder values do not enable those integrations.
 
 Use `docker compose up --build` only when you want the complete containerized stack and its separate Compose PostgreSQL database. Set a real `POSTGRES_PASSWORD`, `JWT_SECRET`, `WEBHOOK_SECRET`, and `INITIAL_ADMIN_PASSWORD` in `.env` first. Production requires independent JWT and webhook secrets of at least 32 characters. On first startup, `INITIAL_ADMIN_PASSWORD` replaces any bundled demo password; other bundled demo users are disabled. The external database credentials (`DB_*`) and Compose database credentials (`POSTGRES_*`) are independent.
@@ -190,11 +190,30 @@ Set `AI_SOURCE` and `CAMERA_ID` in `.env`. For a network camera, set `AI_SOURCE`
 
 The browser-camera broadcast is enabled only for `admin` and `officer_john`. After login, allow browser camera access; the dashboard shows whether frames are reaching the AI engine. The first active camera configured with a `laptop://` URL is used. When running locally, the AI engine must be running alongside the backend, use the same `WEBHOOK_SECRET`, and listen on `AI_STREAM_HOST`/`AI_STREAM_PORT` (defaults: `127.0.0.1:8002`); the backend forwards frames to `AI_STREAM_URL` (default: `http://127.0.0.1:8002`). `AI_SOURCE=browser` leaves camera capture to the browser; set `AI_SOURCE` to an RTSP URL, video file, or local camera index to keep using a separately configured source. Avoid opening the same physical webcam in both browser and Python capture modes.
 
-The supplied `models/model.pt` checkpoint contains the weapon classes `pistol`, `rifle`, and `shotgun`. It was saved with the YOLOv7 architecture, including `MP`, `SPPCSPC`, `RepConv`, `ImplicitA`, `ImplicitM`, and `IDetect`. The matching model and utility modules from WongKinYiu/yolov7 revision `a207844b1ce82d204ab36d87d496728d3d2348e7` are vendored under `ai_engine/models` and `ai_engine/utils`; their GPL-3.0 license is included at `ai_engine/models/YOLOV7-LICENSE.md`. Run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model` to load the checkpoint and run test-frame inference. A passing check verifies compatibility and execution, not weapon-detection accuracy. PyTorch `.pt` checkpoints can contain executable Python objects, so load only trusted files.
+The supplied `models/model.pt` checkpoint contains the weapon classes `pistol`, `rifle`, and `shotgun`. It was saved with the YOLOv7 architecture, including `MP`, `SPPCSPC`, `RepConv`, `ImplicitA`, `ImplicitM`, and `IDetect`. The matching model and utility modules from WongKinYiu/yolov7 revision `a207844b1ce82d204ab36d87d496728d3d2348e7` are vendored under `ai_engine/models` and `ai_engine/utils`; their GPL-3.0 license is included at `ai_engine/models/YOLOV7-LICENSE.md`. The live engine also loads `ai_engine/yolov8n.pt` to detect its COCO `knife` class, while retaining `models/model.pt` for the supported firearm labels. Knife detections use `CONF_THRESHOLD_KNIFE` (default `0.50`); adjust it against representative footage, since lowering the threshold can increase false positives. Pointing `WEAPON_MODEL_PATH` at `yolov8n.pt` alone would replace, not supplement, the firearm checkpoint. Run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model` to load both detectors and run test-frame inference. A passing check verifies compatibility and execution, not detection accuracy. PyTorch `.pt` checkpoints can contain executable Python objects, so load only trusted files.
 
-The bundled `ai_engine/yolov8n.pt` is a separate general COCO model, not weapon-trained weights. The detector only emits alerts for labels `firearm`, `gun`, `handgun`, `knife`, `pistol`, `rifle`, `shotgun`, or `weapon`; generic object classes are not treated as weapon detections. If loading fails, check the startup log for the Ultralytics and YOLOv5 loader errors.
+The bundled `ai_engine/yolov8n.pt` is a general COCO model, not a weapon-specific model; live inference uses it only for the COCO `knife` class. The detector emits alerts for labels `firearm`, `gun`, `handgun`, `knife`, `pistol`, `rifle`, `shotgun`, or `weapon`; generic object classes are not treated as weapon detections. Both models run on each frame, so check performance and false positives with representative, safely obtained footage before relying on alerts.
 
 The same model path works for local Python and Compose: local runs resolve `/models/<file>` to the project `models` folder, while Compose mounts that folder at `/models`. The Compose AI service reads `AI_SOURCE` from `.env` and loads the included pose model from the mounted folder. Fall detection is a posture heuristic built on pose landmarks; validate and tune it for the actual camera angle and environment before relying on alerts.
+
+#### Train a YOLOv8 weapon detector
+
+The labeled dataset in `models/dataset_merged` has one `Weapon` class and train/validation/test splits. Its `data.yaml` resolves image paths relative to its own directory. The supplied `ai_engine/yolov8n.pt` is used as the default COCO knife detector and as a general pretrained initialization; the trained checkpoint is a separate YOLOv8 detector.
+
+Training requires a CUDA-enabled PyTorch installation and an available NVIDIA GPU. Check GPU availability with:
+
+```powershell
+.\.venv-ai\Scripts\python.exe -c "import torch; print(torch.cuda.is_available())"
+```
+
+From the project root, train and validate the model with:
+
+```powershell
+.\.venv-ai\Scripts\yolo.exe detect train model=ai_engine\yolov8n.pt data=models\dataset_merged\data.yaml epochs=100 imgsz=640 device=0 project=models name=weapon-yolov8
+.\.venv-ai\Scripts\yolo.exe detect val model=models\weapon-yolov8\weights\best.pt data=models\dataset_merged\data.yaml split=test device=0
+```
+
+After training and reviewing the test metrics, set `WEAPON_MODEL_PATH=/models/weapon-yolov8/weights/best.pt` in `.env` and restart the AI engine (or recreate the Compose `ai_engine` service). Keep the existing checkpoint configured until the new `best.pt` exists and passes `--check-model`; otherwise weapon detection will be unavailable. This dataset labels weapons as one class and does not establish reliable detection of every weapon type or camera condition. Validate with representative, safely obtained footage before operational use.
 
 Detection evidence is stored in PostgreSQL as text data, with a 20 MB maximum
 per webhook event. For high-volume production use, move image bytes to dedicated
@@ -280,14 +299,14 @@ Outgoing Events:
 Run these from the project root:
 
 ```powershell
+npm test
 npm run lint
 npm run build
-node --test tests/authorization.test.js
 .\.venv-ai\Scripts\python.exe -B -m unittest discover -s tests -p test_ai_engine.py -v
 .\.venv-genai\Scripts\python.exe -B -m unittest discover -s tests -p test_genai_service.py -v
 ```
 
-The Python tests cover mocked weapon-model result handling and the fall-detection pose path. They do not load `models/model.pt` or prove weapon-detection accuracy; use the `--check-model` command above for a real checkpoint load and inference check.
+The Python tests cover mocked weapon/knife-model result handling and the fall-detection pose path. They do not prove detection accuracy; use the `--check-model` command above to load both bundled detectors and run inference on a test frame.
 
 ## Demo and deployment limitations
 
