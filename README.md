@@ -41,7 +41,7 @@ docker compose up --build
 ```
 
 This starts:
-- PostgreSQL database on port `5432` with the required schema and seed data.
+- PostgreSQL database with the required schema and seed data, exposed on host port `5432` by default. If another PostgreSQL service already uses that port, set `POSTGRES_HOST_PORT=5433` in the shell before starting Compose.
 - Application server on port `3000`.
 - Private Python 3.14 GenAI service for authenticated Review Lab media analysis.
 - Python AI service. It defaults to browser-fed mode, where authorized `admin` and `officer_john` sessions stream their permitted camera frames to the engine. To use a separate source instead, set `AI_SOURCE` to a source reachable from the container and make sure `CAMERA_ID` matches a database camera. A camera index such as `0` refers to a camera inside the container, not the Windows host, and may not be available.
