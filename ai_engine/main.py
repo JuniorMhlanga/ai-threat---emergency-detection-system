@@ -31,7 +31,7 @@ import urllib.request
 import urllib.error
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)
 
 try:
     import cv2
@@ -66,6 +66,14 @@ def configured_weapon_model_path():
     if configured_path:
         return configured_path
     return str(DEFAULT_WEAPON_MODEL_PATH) if DEFAULT_WEAPON_MODEL_PATH.is_file() else None
+
+
+def configured_knife_model_path():
+    """Prefer an explicit knife checkpoint, then use the bundled COCO knife checkpoint."""
+    configured_path = os.getenv("KNIFE_MODEL_PATH")
+    if configured_path:
+        return configured_path
+    return str(DEFAULT_KNIFE_MODEL_PATH) if DEFAULT_KNIFE_MODEL_PATH.is_file() else None
 
 
 def supported_weapon_labels(names):
@@ -190,32 +198,37 @@ class ThreatDetectionEngine:
             label.lower()
             for label in supported_weapon_labels(self.yolo_model.names)
         } if self.yolo_model else set()
+        knife_model_path = resolve_model_path(configured_knife_model_path())
         if "knife" in primary_labels:
             logging.info("Knife detection enabled using %s.", self.weapon_model_name)
-        elif not DEFAULT_KNIFE_MODEL_PATH.is_file():
-            logging.error("Knife detection is disabled because the model was not found at %s.", DEFAULT_KNIFE_MODEL_PATH)
+        elif not knife_model_path or not Path(knife_model_path).is_file():
+            logging.error(
+                "Knife detection is disabled because the model was not found at %s.",
+                configured_knife_model_path(),
+            )
         else:
             try:
                 from ultralytics import YOLO
 
-                knife_model = YOLO(str(DEFAULT_KNIFE_MODEL_PATH))
+                knife_model = YOLO(knife_model_path)
                 knife_labels = {label.lower() for label in supported_weapon_labels(knife_model.names)}
                 if "knife" not in knife_labels:
                     logging.error(
                         "Knife detection is disabled because %s has no supported knife label.",
-                        DEFAULT_KNIFE_MODEL_PATH,
+                        knife_model_path,
                     )
                 else:
                     self.knife_model = knife_model
+                    self.knife_model_name = Path(knife_model_path).name
                     logging.info(
                         "Knife detection enabled using %s; labels: %s",
-                        DEFAULT_KNIFE_MODEL_PATH,
+                        knife_model_path,
                         ", ".join(sorted(knife_labels)),
                     )
             except Exception:
                 logging.exception(
                     "Knife detection is disabled because %s could not be loaded.",
-                    DEFAULT_KNIFE_MODEL_PATH,
+                    knife_model_path,
                 )
 
         # Prefer MediaPipe Tasks, which is the supported API in current releases.
@@ -452,31 +465,41 @@ class ThreatDetectionEngine:
         """Run detection on one frame and publish any resulting incidents."""
         detection_camera_id = camera_id or self.camera_id
         with self.inference_lock:
-            weapon_dets = self.detect_weapons_yolo(frame)
-            fall_det = self.detect_fall_posenet(frame)
-            annotated_frame = self.draw_annotations(frame, weapon_dets, fall_det, detection_camera_id)
+            try:
+                weapon_dets = self.detect_weapons_yolo(frame)
+                fall_det = self.detect_fall_posenet(frame)
+                annotated_frame = self.draw_annotations(frame, weapon_dets, fall_det, detection_camera_id)
+            except Exception as e:
+                logging.exception("Frame inference failed for camera %s: %s", detection_camera_id, e)
+                return {"weapon_detections": 0, "fall_detected": False, "error": str(e)}
 
-            for detection in weapon_dets:
-                self.send_webhook_alert(
-                    incident_type="Weapon Detected",
-                    model_name=detection["model_name"],
-                    conf=detection["conf"],
-                    bbox=detection["bbox"],
-                    frame=annotated_frame,
-                    metadata={"label": detection["label"]},
-                    camera_id=detection_camera_id,
-                )
+            try:
+                for detection in weapon_dets:
+                    self.send_webhook_alert(
+                        incident_type="Weapon Detected",
+                        model_name=detection["model_name"],
+                        conf=detection["conf"],
+                        bbox=detection["bbox"],
+                        frame=annotated_frame,
+                        metadata={"label": detection["label"]},
+                        camera_id=detection_camera_id,
+                    )
+            except Exception as e:
+                logging.exception("Weapon webhook alert failed for camera %s: %s", detection_camera_id, e)
 
-            if fall_det:
-                self.send_webhook_alert(
-                    incident_type="Fall/Collapse",
-                    model_name="PoseNet-FallDetect",
+            try:
+                if fall_det:
+                    self.send_webhook_alert(
+                        incident_type="Fall/Collapse",
+                        model_name="PoseNet-FallDetect",
                     conf=fall_det["conf"],
                     bbox=fall_det["bbox"],
                     frame=annotated_frame,
                     metadata=fall_det.get("metadata", {}),
                     camera_id=detection_camera_id,
                 )
+            except Exception as e:
+                logging.exception("Fall webhook alert failed for camera %s: %s", detection_camera_id, e)
 
         return {
             "weapon_detections": len(weapon_dets),

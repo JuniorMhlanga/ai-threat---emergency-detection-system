@@ -199,30 +199,24 @@ Set `AI_SOURCE` and `CAMERA_ID` in `.env`. For a network camera, set `AI_SOURCE`
 
 The browser-camera broadcast is enabled only for `admin` and `officer_john`. After login, allow browser camera access; the dashboard shows whether frames are reaching the AI engine. The first active camera configured with a `laptop://` URL is used. When running locally, the AI engine must be running alongside the backend, use the same `WEBHOOK_SECRET`, and listen on `AI_STREAM_HOST`/`AI_STREAM_PORT` (defaults: `127.0.0.1:8002`); the backend forwards frames to `AI_STREAM_URL` (default: `http://127.0.0.1:8002`). `AI_SOURCE=browser` leaves camera capture to the browser; set `AI_SOURCE` to an RTSP URL, video file, or local camera index to keep using a separately configured source. Avoid opening the same physical webcam in both browser and Python capture modes.
 
-The supplied `models/model.pt` checkpoint contains the weapon classes `pistol`, `rifle`, and `shotgun`. It was saved with the YOLOv7 architecture, including `MP`, `SPPCSPC`, `RepConv`, `ImplicitA`, `ImplicitM`, and `IDetect`. The matching model and utility modules from WongKinYiu/yolov7 revision `a207844b1ce82d204ab36d87d496728d3d2348e7` are vendored under `ai_engine/models` and `ai_engine/utils`; their GPL-3.0 license is included at `ai_engine/models/YOLOV7-LICENSE.md`. The live engine also loads `ai_engine/yolov8n.pt` to detect its COCO `knife` class, while retaining `models/model.pt` for the supported firearm labels. Knife detections use `CONF_THRESHOLD_KNIFE` (default `0.50`); adjust it against representative footage, since lowering the threshold can increase false positives. Pointing `WEAPON_MODEL_PATH` at `yolov8n.pt` alone would replace, not supplement, the firearm checkpoint. Run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model` to load both detectors and run test-frame inference. A passing check verifies compatibility and execution, not detection accuracy. PyTorch `.pt` checkpoints can contain executable Python objects, so load only trusted files.
+The supplied `models/model.pt` checkpoint contains the weapon classes `pistol`, `rifle`, and `shotgun`. It was saved with the YOLOv7 architecture, including `MP`, `SPPCSPC`, `RepConv`, `ImplicitA`, `ImplicitM`, and `IDetect`. The matching model and utility modules from WongKinYiu/yolov7 revision `a207844b1ce82d204ab36d87d496728d3d2348e7` are vendored under `ai_engine/models` and `ai_engine/utils`; their GPL-3.0 license is included at `ai_engine/models/YOLOV7-LICENSE.md`. The live engine also loads `ai_engine/yolov8n.pt` to detect its COCO `knife` class, while retaining `models/model.pt` for the supported firearm labels. Knife detections use `CONF_THRESHOLD_KNIFE` (default `0.50`); adjust it against representative footage, since lowering the threshold can increase false positives. To use an external knife-trained checkpoint instead of the bundled COCO model, set `KNIFE_MODEL_PATH` in `.env` to its path; the trained output is written to `models/knife.pt`, and large external checkpoints should be kept out of git. The engine falls back to `ai_engine/yolov8n.pt` when `KNIFE_MODEL_PATH` is unset. Pointing `WEAPON_MODEL_PATH` at `yolov8n.pt` alone would replace, not supplement, the firearm checkpoint. Run `.\.venv-ai\Scripts\python.exe ai_engine\main.py --check-model` to load both detectors and run test-frame inference. A passing check verifies compatibility and execution, not detection accuracy. PyTorch `.pt` checkpoints can contain executable Python objects, so load only trusted files.
 
 The bundled `ai_engine/yolov8n.pt` is a general COCO model, not a weapon-specific model; live inference uses it only for the COCO `knife` class. The detector emits alerts for labels `firearm`, `gun`, `handgun`, `knife`, `pistol`, `rifle`, `shotgun`, or `weapon`; generic object classes are not treated as weapon detections. Both models run on each frame, so check performance and false positives with representative, safely obtained footage before relying on alerts.
 
 The same model path works for local Python and Compose: local runs resolve `/models/<file>` to the project `models` folder, while Compose mounts that folder at `/models`. The Compose AI service reads `AI_SOURCE` from `.env` and loads the included pose model from the mounted folder. Fall detection is a posture heuristic built on pose landmarks; validate and tune it for the actual camera angle and environment before relying on alerts.
 
-#### Train a YOLOv8 weapon detector
+#### Train a YOLOv8 knife detector
 
-The labeled dataset in `models/dataset_merged` has one `Weapon` class and train/validation/test splits. Its `data.yaml` resolves image paths relative to its own directory. The supplied `ai_engine/yolov8n.pt` is used as the default COCO knife detector and as a general pretrained initialization; the trained checkpoint is a separate YOLOv8 detector.
-
-Training requires a CUDA-enabled PyTorch installation and an available NVIDIA GPU. Check GPU availability with:
-
-```powershell
-.\.venv-ai\Scripts\python.exe -c "import torch; print(torch.cuda.is_available())"
-```
+The labeled knife dataset lives outside the project (it is not committed to git). Point `data.yaml` `path` at its directory; it has train/validation/test splits and one `knife` class. The supplied `ai_engine/yolov8n.pt` is used as the pretrained initialization and as the default COCO knife detector. Training runs on CPU (no GPU required) and writes the trained checkpoint to `models/knife.pt`.
 
 From the project root, train and validate the model with:
 
 ```powershell
-.\.venv-ai\Scripts\yolo.exe detect train model=ai_engine\yolov8n.pt data=models\dataset_merged\data.yaml epochs=100 imgsz=640 device=0 project=models name=weapon-yolov8
-.\.venv-ai\Scripts\yolo.exe detect val model=models\weapon-yolov8\weights\best.pt data=models\dataset_merged\data.yaml split=test device=0
+.\.venv-ai\Scripts\python.exe runs\train_knife.py
+.\.venv-ai\Scripts\python.exe -m yolo detect val model=models\knife.pt data=<path-to-dataset>\data.yaml split=test device=cpu
 ```
 
-After training and reviewing the test metrics, set `WEAPON_MODEL_PATH=/models/weapon-yolov8/weights/best.pt` in `.env` and restart the AI engine (or recreate the Compose `ai_engine` service). Keep the existing checkpoint configured until the new `best.pt` exists and passes `--check-model`; otherwise weapon detection will be unavailable. This dataset labels weapons as one class and does not establish reliable detection of every weapon type or camera condition. Validate with representative, safely obtained footage before operational use.
+After training and reviewing the test metrics, set `KNIFE_MODEL_PATH=/models/knife.pt` in `.env` and restart the AI engine (or recreate the Compose `ai_engine` service). Keep the existing checkpoint configured until the new `knife.pt` exists and passes `--check-model`; otherwise knife detection will fall back to the bundled COCO model. A single-class dataset does not establish reliable detection of every knife or camera condition. Validate with representative, safely obtained footage before operational use.
 
 Detection evidence is stored in PostgreSQL as text data, with a 20 MB maximum
 per webhook event. For high-volume production use, move image bytes to dedicated
