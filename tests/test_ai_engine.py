@@ -19,6 +19,7 @@ from main import (
     DEFAULT_WEAPON_MODEL_PATH,
     ThreatDetectionEngine,
     WEBHOOK_SECRET,
+    configured_knife_model_path,
     configured_weapon_model_path,
     resolve_model_path,
     supported_weapon_labels,
@@ -61,6 +62,14 @@ class WeaponDetectionTests(unittest.TestCase):
 
     def test_bundled_knife_checkpoint_exists(self):
         self.assertTrue(DEFAULT_KNIFE_MODEL_PATH.is_file())
+
+    def test_bundled_knife_checkpoint_is_the_default(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(configured_knife_model_path(), str(DEFAULT_KNIFE_MODEL_PATH))
+
+    def test_explicit_knife_model_path_takes_precedence(self):
+        with patch.dict("os.environ", {"KNIFE_MODEL_PATH": "/models/knife.pt"}, clear=True):
+            self.assertEqual(configured_knife_model_path(), "/models/knife.pt")
 
     def test_knife_class_name_is_supported(self):
         self.assertEqual(supported_weapon_labels(MockKnifeModel.names), ["knife"])

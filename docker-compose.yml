@@ -100,6 +100,7 @@ services:
       AI_STREAM_PORT: "8002"
       POSE_MODEL_PATH: /models/pose_landmarker_lite.task
       WEAPON_MODEL_PATH: ${WEAPON_MODEL_PATH:-/models/model.pt}
+      KNIFE_MODEL_PATH: ${KNIFE_MODEL_PATH:-}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Set WEBHOOK_SECRET in .env}
     volumes:
       - ./models:/models:ro

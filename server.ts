@@ -12,6 +12,7 @@ import { createServer as createViteServer } from "vite";
 import twilio from "twilio";
 import { canAccess, canBroadcastCamera, ROLE_PERMISSIONS } from "./auth.js";
 import { DISPATCH_STATUS_TRANSITIONS, isDispatchTransitionAllowed } from "./incidentWorkflow.js";
+import { DEMO_PASSWORD_HASHES, isDemoPasswordHash } from "./demoCredentials.js";
 import {
   createSmtpTransport,
   getSmtpConfigurationError,
@@ -47,10 +48,6 @@ function configuredSecret(name: string, developmentFallback: string) {
 const JWT_SECRET = configuredSecret("JWT_SECRET", "smart-cctv-dev-secret");
 const WEBHOOK_SECRET = configuredSecret("WEBHOOK_SECRET", "ai_engine_secret_key");
 const INITIAL_ADMIN_PASSWORD = process.env.INITIAL_ADMIN_PASSWORD?.trim();
-const DEMO_PASSWORD_HASHES = [
-  "$2b$10$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW",
-  "$2a$10$PgCXvCdV43NnZHO6Q8Ho/.QUruJuZA5PoP2n3wl5GdMj5v4Ny78p.",
-];
 if (IS_PRODUCTION && INITIAL_ADMIN_PASSWORD &&
   (INITIAL_ADMIN_PASSWORD.length < 12 || SECRET_PLACEHOLDER_PATTERN.test(INITIAL_ADMIN_PASSWORD))) {
   throw new Error("INITIAL_ADMIN_PASSWORD must be a non-placeholder value of at least 12 characters in production.");
@@ -384,17 +381,24 @@ async function ensureDatabaseReady() {
         `, [passwordHash]);
     }
   } else {
-    const defaultPasswordUsers = await pool.query(
-      'SELECT id, username FROM users WHERE password_hash = ANY($1::text[])',
-      [DEMO_PASSWORD_HASHES]
+    const defaultPasswordCandidates = await pool.query(
+      `SELECT id, username, password_hash FROM users
+       WHERE password_hash = ANY($1::text[]) OR LOWER(username) = ANY($2::text[])`,
+      [DEMO_PASSWORD_HASHES, ['admin', 'officer_john', 'dispatcher_sara', 'auditor_lee']]
     );
-    if (defaultPasswordUsers.rows.length > 0) {
+    const defaultPasswordUsers: Array<{ id: number; username: string }> = [];
+    for (const user of defaultPasswordCandidates.rows) {
+      if (await isDemoPasswordHash(user.password_hash)) {
+        defaultPasswordUsers.push(user);
+      }
+    }
+    if (defaultPasswordUsers.length > 0) {
       if (!INITIAL_ADMIN_PASSWORD) {
         if (IS_PRODUCTION) {
           throw new Error("The database still contains demo credentials. Set INITIAL_ADMIN_PASSWORD to replace them before production startup.");
         }
       }
-      for (const user of defaultPasswordUsers.rows) {
+      for (const user of defaultPasswordUsers) {
         const password = IS_PRODUCTION && user.username.toLowerCase() !== 'admin'
           ? randomBytes(32).toString('hex')
           : IS_PRODUCTION ? INITIAL_ADMIN_PASSWORD! : 'admin123';
