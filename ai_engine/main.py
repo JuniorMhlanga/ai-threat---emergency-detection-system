@@ -68,11 +68,6 @@ def configured_weapon_model_path():
     return str(DEFAULT_WEAPON_MODEL_PATH) if DEFAULT_WEAPON_MODEL_PATH.is_file() else None
 
 
-def configured_knife_model_path():
-    """Prefer an explicit knife checkpoint, then use the bundled COCO checkpoint."""
-    return os.getenv("KNIFE_MODEL_PATH") or str(DEFAULT_KNIFE_MODEL_PATH)
-
-
 def supported_weapon_labels(names):
     """Return model labels that the engine is configured to report as weapons."""
     labels = names.values() if isinstance(names, dict) else names
@@ -195,34 +190,32 @@ class ThreatDetectionEngine:
             label.lower()
             for label in supported_weapon_labels(self.yolo_model.names)
         } if self.yolo_model else set()
-        knife_model_path = resolve_model_path(configured_knife_model_path())
         if "knife" in primary_labels:
             logging.info("Knife detection enabled using %s.", self.weapon_model_name)
-        elif not Path(knife_model_path).is_file():
-            logging.error("Knife detection is disabled because the model was not found at %s.", knife_model_path)
+        elif not DEFAULT_KNIFE_MODEL_PATH.is_file():
+            logging.error("Knife detection is disabled because the model was not found at %s.", DEFAULT_KNIFE_MODEL_PATH)
         else:
             try:
                 from ultralytics import YOLO
 
-                knife_model = YOLO(knife_model_path)
+                knife_model = YOLO(str(DEFAULT_KNIFE_MODEL_PATH))
                 knife_labels = {label.lower() for label in supported_weapon_labels(knife_model.names)}
                 if "knife" not in knife_labels:
                     logging.error(
                         "Knife detection is disabled because %s has no supported knife label.",
-                        knife_model_path,
+                        DEFAULT_KNIFE_MODEL_PATH,
                     )
                 else:
                     self.knife_model = knife_model
-                    self.knife_model_name = Path(knife_model_path).name
                     logging.info(
                         "Knife detection enabled using %s; labels: %s",
-                        knife_model_path,
+                        DEFAULT_KNIFE_MODEL_PATH,
                         ", ".join(sorted(knife_labels)),
                     )
             except Exception:
                 logging.exception(
                     "Knife detection is disabled because %s could not be loaded.",
-                    knife_model_path,
+                    DEFAULT_KNIFE_MODEL_PATH,
                 )
 
         # Prefer MediaPipe Tasks, which is the supported API in current releases.
