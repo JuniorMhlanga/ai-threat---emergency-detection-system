@@ -1,7 +1,7 @@
 export const ROLE_PERMISSIONS = {
-  1: ['dashboard', 'cameras', 'incidents', 'ai_lab', 'audit_logs', 'dispatch_request', 'dispatch_view', 'dispatch_manage', 'acknowledge', 'resolve'],
-  2: ['dashboard', 'cameras', 'incidents', 'dispatch_request', 'dispatch_view', 'acknowledge'],
-  3: ['dashboard', 'incidents', 'dispatch_view', 'dispatch_manage'],
+  1: ['dashboard', 'cameras', 'incidents', 'ai_lab', 'audit_logs', 'dispatch_request', 'dispatch_view', 'dispatch_manage', 'acknowledge', 'resolve', 'flag_false_alarm', 'refer_back'],
+  2: ['dashboard', 'cameras', 'incidents', 'dispatch_view', 'acknowledge', 'flag_false_alarm'],
+  3: ['dashboard', 'incidents', 'dispatch_view', 'dispatch_manage', 'dispatch_request', 'flag_false_alarm'],
   4: ['dashboard', 'incidents', 'audit_logs'],
 };
 

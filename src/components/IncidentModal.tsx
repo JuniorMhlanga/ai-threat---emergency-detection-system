@@ -24,6 +24,10 @@ interface IncidentModalProps {
   canAcknowledge: boolean;
   canResolve: boolean;
   canDispatch: boolean;
+  canFlagFalseAlarm: boolean;
+  canReferBack: boolean;
+  onFlagFalseAlarm: (id: number, note?: string) => void;
+  onReferBack: (id: number, note?: string) => void;
   timeline: IncidentTimelineEvent[];
   timelineLoading: boolean;
   timelineError?: string | null;
@@ -39,6 +43,10 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
   canAcknowledge,
   canResolve,
   canDispatch,
+  canFlagFalseAlarm,
+  canReferBack,
+  onFlagFalseAlarm,
+  onReferBack,
   timeline,
   timelineLoading,
   timelineError,
@@ -48,6 +56,7 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
   const [dispatchSuccess, setDispatchSuccess] = useState(false);
   const [responderType, setResponderType] = useState<ResponderType>('Police');
   const [dispatchNotes, setDispatchNotes] = useState('');
+  const [referralNote, setReferralNote] = useState('');
 
   useEffect(() => {
     if (!incident) return;
@@ -278,7 +287,7 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
                     className="bg-red-600 hover:bg-red-500 text-white font-semibold text-xs px-4 py-2.5 rounded-xl shadow flex items-center space-x-1.5 transition-all"
                   >
                     <Radio className="w-4 h-4" />
-                    <span>Request {responderType}</span>
+                    <span>Assign {responderType}</span>
                   </button>
                 </div>
               )}
@@ -289,6 +298,40 @@ export const IncidentModal: React.FC<IncidentModalProps> = ({
                 <p className="w-full text-[10px] text-slate-400">
                   {incident.dispatch_responder_type} request is {incident.dispatch_status.replace('_', ' ')} in the dispatcher queue.
                 </p>
+              )}
+
+              {canFlagFalseAlarm && !isClosed && incident.response_status === 'acknowledged' && (
+                <button
+                  type="button"
+                  onClick={() => onFlagFalseAlarm(incident.id)}
+                  className="bg-amber-600 hover:bg-amber-500 text-white font-semibold text-xs px-4 py-2.5 rounded-xl shadow flex items-center space-x-1.5 transition-all"
+                >
+                  <AlertCircle className="w-4 h-4" />
+                  <span>Mark as False Alert (no responder)</span>
+                </button>
+              )}
+
+              {canReferBack && !isClosed && incident.response_status === 'acknowledged' && (
+                <div className="flex w-full flex-wrap items-end gap-2">
+                  <label className="flex flex-col gap-1 text-[10px] text-slate-400">
+                    Referral note (optional)
+                    <input
+                      value={referralNote}
+                      onChange={(event) => setReferralNote(event.target.value.slice(0, 500))}
+                      maxLength={500}
+                      placeholder="Why is this being returned to the dispatcher?"
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => onReferBack(incident.id, referralNote || undefined)}
+                    className="bg-slate-600 hover:bg-slate-500 text-white font-semibold text-xs px-4 py-2.5 rounded-xl shadow flex items-center space-x-1.5 transition-all"
+                  >
+                    <MapPin className="w-4 h-4" />
+                    <span>Refer back to dispatcher</span>
+                  </button>
+                </div>
               )}
 
               {canResolve && !isClosed && (

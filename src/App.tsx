@@ -57,7 +57,7 @@ export default function App() {
     }
   };
 
-  const hasAccess = (access: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch_request' | 'dispatch_view' | 'dispatch_manage' | 'acknowledge' | 'resolve') => {
+  const hasAccess = (access: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch_request' | 'dispatch_view' | 'dispatch_manage' | 'acknowledge' | 'resolve' | 'flag_false_alarm' | 'refer_back') => {
     if (!currentUser) return false;
     return canAccess(currentUser.role_id, access);
   };
@@ -553,6 +553,56 @@ export default function App() {
     }
   };
 
+  const handleFlagFalseAlarm = async (id: number, note?: string) => {
+    if (!currentUser || !hasAccess('flag_false_alarm')) return;
+
+    setIncidentActionError(null);
+    try {
+      const res = await fetch(`/api/incidents/${id}/false-alarm`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ resolution_note: note || undefined }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || `Server returned ${res.status}`);
+      }
+
+      const updated: Incident = data?.incident ?? data;
+      setIncidents((current) => current.map((incident) => incident.id === id ? { ...incident, ...updated } : incident));
+      setSelectedIncident((current) => current?.id === id ? { ...current, ...updated } : current);
+      void fetchData();
+    } catch (error) {
+      console.error('False-alarm flag failed:', error);
+      setIncidentActionError(`Could not flag incident #${id} as a false alert: ${error instanceof Error ? error.message : 'Unexpected error'}`);
+    }
+  };
+
+  const handleReferBack = async (id: number, note?: string) => {
+    if (!currentUser || !hasAccess('refer_back')) return;
+
+    setIncidentActionError(null);
+    try {
+      const res = await fetch(`/api/incidents/${id}/refer-back`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ note: note || undefined }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || `Server returned ${res.status}`);
+      }
+
+      const updated: Incident = data?.incident ?? data;
+      setIncidents((current) => current.map((incident) => incident.id === id ? { ...incident, ...updated } : incident));
+      setSelectedIncident((current) => current?.id === id ? { ...current, ...updated } : current);
+      void fetchData();
+    } catch (error) {
+      console.error('Refer-back failed:', error);
+      setIncidentActionError(`Could not refer incident #${id} back: ${error instanceof Error ? error.message : 'Unexpected error'}`);
+    }
+  };
+
   const handleTriggerWebhook = async (
     cameraId: number,
     incidentType: 'Weapon Detected' | 'Fall/Collapse',
@@ -909,7 +959,7 @@ export default function App() {
           <div className="rounded-2xl border border-blue-700/40 bg-blue-950/20 p-5">
             <p className="text-xs uppercase tracking-[0.25em] text-blue-300">Security officer view</p>
             <h2 className="mt-2 text-2xl font-bold text-white">Monitoring and response dashboard</h2>
-            <p className="mt-2 text-sm text-slate-300">Review live camera health, acknowledge incidents, and submit Police or Ambulance requests to the dispatcher. Only an administrator can resolve a case.</p>
+            <p className="mt-2 text-sm text-slate-300">Review live camera health, acknowledge incidents, and flag false alerts. The dispatcher assigns Police or Ambulance; only an administrator can resolve a case or refer it back.</p>
           </div>
 
           <MetricsOverview
@@ -1333,9 +1383,14 @@ export default function App() {
         onAcknowledge={handleAcknowledge}
         onResolve={handleResolve}
         onDispatch={handleIncidentDispatch}
+        onFlagFalseAlarm={handleFlagFalseAlarm}
+        onReferBack={handleReferBack}
         canAcknowledge={hasAccess('acknowledge')}
         canResolve={hasAccess('resolve')}
-        canDispatch={hasAccess('dispatch_request')}
+        canFlagFalseAlarm={hasAccess('flag_false_alarm')}
+        canReferBack={hasAccess('refer_back')}
+        // Only the dispatcher (Sara) assigns Police or Ambulance to an acknowledged incident.
+        canDispatch={currentUser?.role_id === 3 && hasAccess('dispatch_request')}
         timeline={incidentTimeline}
         timelineLoading={incidentTimelineLoading}
         timelineError={incidentTimelineError}

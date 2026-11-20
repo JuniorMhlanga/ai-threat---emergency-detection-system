@@ -8,30 +8,48 @@ test('super admin has all permissions', () => {
   assert.ok(canAccess(1, 'resolve'));
 });
 
-test('security officer can acknowledge and request dispatch but cannot resolve or access audit logs', () => {
+test('security officer can acknowledge and flag false alerts but cannot request dispatch, manage dispatch, or access audit logs', () => {
   assert.equal(canAccess(2, 'audit_logs'), false);
   assert.equal(canAccess(2, 'cameras'), true);
   assert.equal(canAccess(2, 'acknowledge'), true);
-  assert.equal(canAccess(2, 'dispatch_request'), true);
+  assert.equal(canAccess(2, 'dispatch_request'), false);
   assert.equal(canAccess(2, 'dispatch_view'), true);
   assert.equal(canAccess(2, 'dispatch_manage'), false);
   assert.equal(canAccess(2, 'resolve'), false);
+  assert.equal(canAccess(2, 'flag_false_alarm'), true);
+  assert.equal(canAccess(2, 'refer_back'), false);
 });
 
-test('dispatcher can view and manage dispatch but cannot request, acknowledge, or resolve incidents', () => {
+test('dispatcher can request and manage dispatch and flag false alerts but cannot acknowledge or resolve incidents', () => {
   assert.equal(canAccess(3, 'dispatch_view'), true);
   assert.equal(canAccess(3, 'dispatch_manage'), true);
-  assert.equal(canAccess(3, 'dispatch_request'), false);
+  assert.equal(canAccess(3, 'dispatch_request'), true);
   assert.equal(canAccess(3, 'incidents'), true);
   assert.equal(canAccess(3, 'acknowledge'), false);
   assert.equal(canAccess(3, 'resolve'), false);
+  assert.equal(canAccess(3, 'flag_false_alarm'), true);
+  assert.equal(canAccess(3, 'refer_back'), false);
 });
 
-test('only security officers and admins can submit dispatch requests', () => {
+test('only admins and dispatchers can submit dispatch requests', () => {
   assert.equal(canAccess(1, 'dispatch_request'), true);
-  assert.equal(canAccess(2, 'dispatch_request'), true);
-  assert.equal(canAccess(3, 'dispatch_request'), false);
+  assert.equal(canAccess(2, 'dispatch_request'), false);
+  assert.equal(canAccess(3, 'dispatch_request'), true);
   assert.equal(canAccess(4, 'dispatch_request'), false);
+});
+
+test('security officer and dispatcher can flag incidents as false alarms', () => {
+  assert.equal(canAccess(1, 'flag_false_alarm'), true);
+  assert.equal(canAccess(2, 'flag_false_alarm'), true);
+  assert.equal(canAccess(3, 'flag_false_alarm'), true);
+  assert.equal(canAccess(4, 'flag_false_alarm'), false);
+});
+
+test('only administrators can refer incidents back to the dispatcher', () => {
+  assert.equal(canAccess(1, 'refer_back'), true);
+  assert.equal(canAccess(2, 'refer_back'), false);
+  assert.equal(canAccess(3, 'refer_back'), false);
+  assert.equal(canAccess(4, 'refer_back'), false);
 });
 
 test('only dispatchers and admins can manage dispatch request status', () => {
@@ -62,6 +80,8 @@ test('role permissions are defined for supported roles', () => {
     'dispatch_manage',
     'acknowledge',
     'resolve',
+    'flag_false_alarm',
+    'refer_back',
   ]);
 });
 

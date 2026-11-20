@@ -570,7 +570,7 @@ async function requireAuth(req: any, res: any, next: any) {
   }
 }
 
-function requirePermission(permission: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch_request' | 'dispatch_view' | 'dispatch_manage' | 'acknowledge' | 'resolve') {
+function requirePermission(permission: 'dashboard' | 'cameras' | 'incidents' | 'ai_lab' | 'audit_logs' | 'dispatch_request' | 'dispatch_view' | 'dispatch_manage' | 'acknowledge' | 'resolve' | 'flag_false_alarm' | 'refer_back') {
   return (req: any, res: any, next: any) => {
     if (!req.user) {
       return res.status(401).json({ error: 'Authentication required' });
@@ -1031,6 +1031,11 @@ app.post("/api/auth/login", async (req, res) => {
   }
 
   if (!existingUser) {
+    try {
+      await addAuditLog(null, null, "USER_LOGIN_FAILED", `Failed login attempt for unknown user: ${username}`);
+    } catch (error) {
+      console.error("[Database Error] Could not record failed login audit", error);
+    }
     return res.status(401).json({ error: "Unknown user" });
   }
 
@@ -1039,6 +1044,11 @@ app.post("/api/auth/login", async (req, res) => {
     : password === 'admin123';
 
   if (!matches) {
+    try {
+      await addAuditLog(existingUser.id, existingUser.username, "USER_LOGIN_FAILED", `Failed login attempt for user ${existingUser.username}: invalid password`);
+    } catch (error) {
+      console.error("[Database Error] Could not record failed login audit", error);
+    }
     return res.status(401).json({ error: "Invalid password" });
   }
 
@@ -1693,6 +1703,165 @@ app.patch("/api/incidents/:id/resolve", requireAuth, requirePermission('resolve'
   } catch (error) {
     console.error("[Database Error] Incident resolution failed", error);
     res.status(500).json({ error: "Failed to resolve incident in the configured database" });
+  }
+});
+
+// A security officer or dispatcher can flag an acknowledged incident as a false alert
+// without assigning Police or Ambulance. Audited and broadcast like every other decision.
+app.patch("/api/incidents/:id/false-alarm", requireAuth, requirePermission('flag_false_alarm'), async (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const { resolution_note } = req.body;
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: "Invalid incident ID" });
+
+  try {
+    let incident;
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const existing = await client.query(
+          `SELECT i.id, i.incident_type, i.response_status, i.acknowledged_by, i.acknowledged_at,
+                  c.location AS camera_location
+           FROM incidents i LEFT JOIN cameras c ON c.id = i.camera_id WHERE i.id = $1`,
+          [id]
+        );
+        if (!existing.rows[0]) {
+          await client.query("ROLLBACK");
+          return res.status(404).json({ error: "Incident not found" });
+        }
+        incident = existing.rows[0];
+        if (incident.response_status === "resolved" || incident.response_status === "false_alarm") {
+          await client.query("ROLLBACK");
+          return res.status(409).json({ error: "A closed incident cannot be flagged as a false alert" });
+        }
+        const updated = await client.query(
+          `UPDATE incidents SET response_status = 'false_alarm' WHERE id = $1
+           RETURNING id, incident_type, response_status, acknowledged_by, acknowledged_at`,
+          [id]
+        );
+        incident = { ...incident, ...updated.rows[0] };
+        const actor = req.user.username;
+        const detail = `Security operator ${actor} flagged Incident #${id} (${incident.incident_type}) as a false alert. No Police or Ambulance responder was assigned.${resolution_note ? ` Note: ${resolution_note}` : ""}`;
+        const audit = await client.query(
+          `INSERT INTO audit_logs (user_id, incident_id, action, details) VALUES ($1, $2, 'INCIDENT_FALSE_ALARM', $3)
+           RETURNING id, user_id, incident_id, action, details, timestamp`,
+          [req.user.id, id, detail]
+        );
+        await client.query("COMMIT");
+        auditLogs.unshift({ ...audit.rows[0], username: actor });
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    } else {
+      incident = incidents.find((i) => i.id === id);
+      if (!incident) return res.status(404).json({ error: "Incident not found" });
+      if (incident.response_status === "resolved" || incident.response_status === "false_alarm") {
+        return res.status(409).json({ error: "A closed incident cannot be flagged as a false alert" });
+      }
+      incident.response_status = "false_alarm";
+      await addAuditLog(req.user.id, req.user.username, "INCIDENT_FALSE_ALARM", `Security operator ${req.user.username} flagged Incident #${id} (${incident.incident_type}) as a false alert. No Police or Ambulance responder was assigned.${resolution_note ? ` Note: ${resolution_note}` : ""}`, id);
+    }
+
+    broadcastWebSocketMessage("INCIDENT_UPDATED", incident);
+    res.json({ incident, message: "Incident flagged as a false alert. No police or ambulance responder was assigned." });
+  } catch (error) {
+    console.error("[Database Error] False-alarm flagging failed", error);
+    res.status(500).json({ error: "Failed to flag incident as a false alert" });
+  }
+});
+
+// Only an administrator can refer an incident back to the dispatcher, and only while the
+// task has not been handed to a responder yet (no responder dispatched / en route / completed).
+app.patch("/api/incidents/:id/refer-back", requireAuth, requirePermission('refer_back'), async (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const { note } = req.body;
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: "Invalid incident ID" });
+
+  try {
+    let incident;
+    let cancelledRequestId: number | null = null;
+    if (pool) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const existing = await client.query(
+          `SELECT i.id, i.incident_type, i.response_status, i.acknowledged_by, i.acknowledged_at,
+                  c.location AS camera_location
+           FROM incidents i LEFT JOIN cameras c ON c.id = i.camera_id WHERE i.id = $1`,
+          [id]
+        );
+        if (!existing.rows[0]) {
+          await client.query("ROLLBACK");
+          return res.status(404).json({ error: "Incident not found" });
+        }
+        incident = existing.rows[0];
+        if (incident.response_status !== "acknowledged") {
+          await client.query("ROLLBACK");
+          return res.status(409).json({ error: "Only an acknowledged incident that has not been handed to a responder can be referred back" });
+        }
+        const openRequest = await client.query(
+          `SELECT id FROM dispatch_requests
+           WHERE incident_id = $1 AND status NOT IN ('completed', 'cancelled')
+           LIMIT 1`,
+          [id]
+        );
+        if (openRequest.rows[0]) {
+          await client.query(
+            `UPDATE dispatch_requests SET status = 'cancelled', handled_by = $2, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $1 AND status NOT IN ('completed', 'cancelled')`,
+            [openRequest.rows[0].id, req.user.id]
+          );
+          cancelledRequestId = openRequest.rows[0].id;
+        }
+        const updated = await client.query(
+          `UPDATE incidents SET response_status = 'acknowledged' WHERE id = $1
+           RETURNING id, incident_type, response_status, acknowledged_by, acknowledged_at`,
+          [id]
+        );
+        incident = { ...incident, ...updated.rows[0] };
+        const actor = req.user.username;
+        const detail = `Administrator ${actor} referred Incident #${id} (${incident.incident_type}) back to the dispatcher; task not yet handled.${note ? ` Note: ${note}` : ""}${cancelledRequestId ? ` Outstanding dispatch request #${cancelledRequestId} cancelled.` : ""}`;
+        const audit = await client.query(
+          `INSERT INTO audit_logs (user_id, incident_id, action, details) VALUES ($1, $2, 'INCIDENT_REFERRED_BACK', $3)
+           RETURNING id, user_id, incident_id, action, details, timestamp`,
+          [req.user.id, id, detail]
+        );
+        await client.query("COMMIT");
+        auditLogs.unshift({ ...audit.rows[0], username: actor });
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    } else {
+      incident = incidents.find((i) => i.id === id);
+      if (!incident) return res.status(404).json({ error: "Incident not found" });
+      if (incident.response_status !== "acknowledged") {
+        return res.status(409).json({ error: "Only an acknowledged incident that has not been handed to a responder can be referred back" });
+      }
+      const open = dispatchRequests.find((r) => r.incident_id === id && !["completed", "cancelled"].includes(r.status));
+      if (open) {
+        open.status = "cancelled";
+        open.handled_by = req.user.id;
+        open.updated_at = new Date().toISOString();
+        cancelledRequestId = open.id;
+      }
+      incident.response_status = "acknowledged";
+      await addAuditLog(req.user.id, req.user.username, "INCIDENT_REFERRED_BACK", `Administrator ${req.user.username} referred Incident #${id} (${incident.incident_type}) back to the dispatcher; task not yet handled.${note ? ` Note: ${note}` : ""}${cancelledRequestId ? ` Outstanding dispatch request #${cancelledRequestId} cancelled.` : ""}`, id);
+    }
+
+    broadcastWebSocketMessage("INCIDENT_UPDATED", incident);
+    if (cancelledRequestId) {
+      broadcastWebSocketMessage("DISPATCH_UPDATED", { id: cancelledRequestId, status: "cancelled" });
+    }
+    res.json({ incident, message: "Incident referred back to the dispatcher queue for reassignment." });
+  } catch (error) {
+    console.error("[Database Error] Incident referral failed", error);
+    res.status(500).json({ error: "Failed to refer incident back to the dispatcher" });
   }
 });
 
