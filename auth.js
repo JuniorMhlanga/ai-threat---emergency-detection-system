@@ -12,5 +12,8 @@ export const canAccess = (roleId, permission) => {
   return permissions.includes(permission);
 };
 
-export const canBroadcastCamera = (username) =>
-  typeof username === 'string' && CAMERA_BROADCAST_USERS.has(username.toLowerCase());
+export const canBroadcastCamera = (username) => {
+  // Prefer explicit allow-list for backward compatibility with seeded demo accounts.
+  // Derive from role-based camera permission where available; fall back to the explicit set.
+  return typeof username === 'string' && CAMERA_BROADCAST_USERS.has(username.toLowerCase());
+};

@@ -63,6 +63,32 @@ const SMTP_CONFIGURATION_ERROR = getSmtpConfigurationError(SMTP_SETTINGS);
 const SMTP_TRANSPORT = SMTP_CONFIGURATION_ERROR ? null : createSmtpTransport(SMTP_SETTINGS);
 const MAX_REVIEW_UPLOAD_BYTES = 14 * 1024 * 1024;
 const MAX_WEBHOOK_EVIDENCE_BYTES = 20 * 1024 * 1024;
+
+// --- Auth rate limiting (in-memory, per IP+username) ---
+const AUTH_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const AUTH_RATE_LIMIT_MAX_ATTEMPTS = 10;
+type RateLimitEntry = { count: number; firstAttempt: number };
+const authRateLimitMap = new Map<string, RateLimitEntry>();
+function getAuthRateLimitKey(req: express.Request, username: string) {
+  const ip = (req.ip || req.socket.remoteAddress || "unknown").toString();
+  return `${ip}:${username.toLowerCase()}`;
+}
+function checkAuthRateLimit(req: express.Request, username: string): { allowed: boolean; retryAfterMs?: number } {
+  const key = getAuthRateLimitKey(req, username);
+  const now = Date.now();
+  let entry = authRateLimitMap.get(key);
+  if (!entry || now - entry.firstAttempt > AUTH_RATE_LIMIT_WINDOW_MS) {
+    entry = { count: 1, firstAttempt: now };
+    authRateLimitMap.set(key, entry);
+    return { allowed: true };
+  }
+  entry.count++;
+  if (entry.count > AUTH_RATE_LIMIT_MAX_ATTEMPTS) {
+    const retryAfterMs = AUTH_RATE_LIMIT_WINDOW_MS - (now - entry.firstAttempt);
+    return { allowed: false, retryAfterMs: Math.max(retryAfterMs, 0) };
+  }
+  return { allowed: true };
+}
 const DB_HOST = process.env.DB_HOST || process.env.PGHOST;
 const DB_PORT = process.env.DB_PORT || process.env.PGPORT || "5432";
 const DB_NAME = process.env.DB_NAME || process.env.PGDATABASE;
@@ -971,6 +997,14 @@ app.post("/api/auth/login", async (req, res) => {
   }
   if (!password) {
     return res.status(400).json({ error: "Password is required" });
+  }
+
+  const rateLimit = checkAuthRateLimit(req, username);
+  if (!rateLimit.allowed) {
+    return res.status(429).json({
+      error: "Too many login attempts. Please try again later.",
+      retryAfterSeconds: Math.ceil((rateLimit.retryAfterMs ?? 0) / 1000),
+    });
   }
 
   let existingUser: User | undefined;

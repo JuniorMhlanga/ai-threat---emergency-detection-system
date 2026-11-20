@@ -58,6 +58,8 @@ POSE_MODEL_PATH = os.getenv("POSE_MODEL_PATH", "/models/pose_landmarker_lite.tas
 DEFAULT_WEAPON_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "model.pt"
 DEFAULT_KNIFE_MODEL_PATH = Path(__file__).resolve().parent / "yolov8n.pt"
 WEAPON_CLASS_NAMES = {"firearm", "gun", "handgun", "knife", "pistol", "rifle", "shotgun", "weapon"}
+WEBHOOK_MAX_RETRIES = int(os.getenv("WEBHOOK_MAX_RETRIES", "3"))
+WEBHOOK_RETRY_BACKOFF_BASE = float(os.getenv("WEBHOOK_RETRY_BACKOFF_BASE", "2"))
 
 
 def configured_weapon_model_path():
@@ -442,21 +444,52 @@ class ThreatDetectionEngine:
         }
 
         def _async_send():
+            last_error = None
+            for attempt in range(1, WEBHOOK_MAX_RETRIES + 1):
+                try:
+                    data = json.dumps(payload).encode('utf-8')
+                    req = urllib.request.Request(
+                        self.webhook_url,
+                        data=data,
+                        headers={
+                            'Content-Type': 'application/json',
+                            'Authorization': f'Bearer {WEBHOOK_SECRET}',
+                            'X-Webhook-Secret': WEBHOOK_SECRET,
+                        }
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as response:
+                        logging.info(f"Webhook dispatched to {self.webhook_url} -> Status {response.status}")
+                        return
+                except Exception as e:
+                    last_error = e
+                    if attempt < WEBHOOK_MAX_RETRIES:
+                        backoff = min(WEBHOOK_RETRY_BACKOFF_BASE ** (attempt - 1), 30.0)
+                        logging.warning(
+                            "Webhook delivery attempt %d/%d failed for camera %s: %s. Retrying in %.1fs...",
+                            attempt,
+                            WEBHOOK_MAX_RETRIES,
+                            detection_camera_id,
+                            e,
+                            backoff,
+                        )
+                        time.sleep(backoff)
+                    else:
+                        logging.error(
+                            "Webhook delivery failed after %d attempts for camera %s: %s",
+                            WEBHOOK_MAX_RETRIES,
+                            detection_camera_id,
+                            e,
+                        )
+
+            # Fallback: persist undelivered alert to local queue for later reconciliation
             try:
-                data = json.dumps(payload).encode('utf-8')
-                req = urllib.request.Request(
-                    self.webhook_url,
-                    data=data,
-                    headers={
-                        'Content-Type': 'application/json',
-                        'Authorization': f'Bearer {WEBHOOK_SECRET}',
-                        'X-Webhook-Secret': WEBHOOK_SECRET,
-                    }
-                )
-                with urllib.request.urlopen(req, timeout=5) as response:
-                    logging.info(f"Webhook dispatched to {self.webhook_url} -> Status {response.status}")
-            except Exception as e:
-                logging.error(f"Failed to deliver webhook alert: {e}")
+                fallback_dir = Path(__file__).resolve().parent.parent / "runs" / "webhook_queue"
+                fallback_dir.mkdir(parents=True, exist_ok=True)
+                fallback_file = fallback_dir / f"{int(now * 1000)}_{detection_camera_id}_{incident_type.replace(' ', '_')}.json"
+                fallback_file.write_text(json.dumps(payload, indent=2))
+                logging.info("Undelivered alert persisted to %s", fallback_file)
+            except Exception as write_err:
+                logging.error("Failed to persist undelivered alert: %s", write_err)
 
         # Dispatch on separate background thread to keep video processing non-blocking
         threading.Thread(target=_async_send, daemon=True).start()
@@ -521,15 +554,37 @@ class ThreatDetectionEngine:
 
         self.is_running = True
         frame_count = 0
+        reconnect_attempts = 0
+        max_reconnect_attempts = int(os.getenv("AI_MAX_RECONNECT_ATTEMPTS", "10"))
+        reconnect_backoff_base = float(os.getenv("AI_RECONNECT_BACKOFF_BASE", "2"))
 
         while self.is_running:
             ret, frame = cap.read()
             if not ret:
-                logging.warning("End of stream or connection drop. Re-attaching RTSP source...")
-                time.sleep(2)
+                reconnect_attempts += 1
+                if reconnect_attempts > max_reconnect_attempts:
+                    logging.error(
+                        "Stream source %s unreachable after %d reconnect attempts. Stopping stream.",
+                        self.stream_source,
+                        reconnect_attempts,
+                    )
+                    break
+                backoff = min(reconnect_backoff_base ** (reconnect_attempts - 1), 60.0)
+                logging.warning(
+                    "End of stream or connection drop (attempt %d/%d). Re-attaching in %.1fs...",
+                    reconnect_attempts,
+                    max_reconnect_attempts,
+                    backoff,
+                )
+                time.sleep(backoff)
                 cap = cv2.VideoCapture(self.stream_source)
+                if not cap.isOpened():
+                    time.sleep(0.5)
+                    continue
+                reconnect_attempts = 0
                 continue
 
+            reconnect_attempts = 0
             frame_count += 1
             # Perform AI inference every N frames to conserve GPU/CPU
             if frame_count % 3 == 0:
